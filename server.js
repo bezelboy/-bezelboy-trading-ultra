@@ -3,6 +3,7 @@ const cors = require("cors");
 const fs = require("fs");
 const path = require("path");
 const { analyze, backtest, research, DEFAULTS } = require("./engine");
+const { registerScan } = require("./scan");
 
 const app = express();
 app.use(cors());
@@ -223,6 +224,10 @@ app.get("/api/signal", async (req, res) => {
     res.status(502).json({ error: err.message || "Analysis service error.", direction: "NO DATA" });
   }
 });
+
+// Scans several timeframes with the same strict rules (see scan.js). Example:
+//   /api/scan?symbol=EUR/USD
+registerScan(app, { apiKey: API_KEY, getCandles, normalizeSymbol });
 
 // Replays the engine's rules over real historical candles from Twelve Data.
 // Example: /api/backtest?symbol=EUR/USD&interval=15min

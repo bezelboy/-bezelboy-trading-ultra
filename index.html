@@ -24,7 +24,7 @@
         <div class="status"><i></i><span id="connection">Dashboard loaded · signal engine not connected</span></div>
       </section>
 
-      <section class="panel">
+      <section class="panel" id="analyzer">
         <div class="section-head"><h3>Signal analyzer</h3><span class="muted">PAPER ANALYSIS</span></div>
         <label for="asset">Market instrument</label>
         <select id="asset">
@@ -46,7 +46,6 @@
           <option value="30min">30 minutes</option>
           <option value="1h">1 hour</option>
           <option value="4h">4 hours</option>
-          <option value="1day">1 day</option>
         </select>
         <button id="analyze" class="primary">Analyze market</button>
         <div id="result" class="result" aria-live="polite">
@@ -54,9 +53,14 @@
           <strong>No analysis yet</strong>
           <p>Connect the backend before requesting a signal. This dashboard will not invent BUY/SELL alerts.</p>
         </div>
+        <button id="scan" class="primary">Scan all timeframes</button>
+        <div id="scanResult" class="result" aria-live="polite">
+          <strong>No scan yet</strong>
+          <p>Checks 5m, 15m, 30m and 1h with the same strict rules and shows which one has a setup, or none.</p>
+        </div>
       </section>
 
-      <section class="panel">
+      <section class="panel" id="methods">
         <div class="section-head"><h3>Analysis methods</h3><span class="muted">ENGINE PLAN</span></div>
         <div class="methods">
           <span>Wavelet</span><span>Kalman</span><span>PACF</span><span>GARCH(1,1)</span>

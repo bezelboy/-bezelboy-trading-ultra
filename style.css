@@ -8,7 +8,13 @@ main{display:grid;gap:14px}.panel{background:linear-gradient(145deg,#181a25,#1d1
 .section-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:16px}.section-head h3{font-size:18px;margin:0}.muted{font-size:9px;letter-spacing:1.5px;color:var(--muted)}
 label{display:block;color:var(--muted);font-size:12px;margin:13px 0 7px}select{width:100%;padding:14px;border-radius:12px;background:#10121b;border:1px solid #39394d;color:var(--text);font-size:15px}
 button{width:100%;border:0;border-radius:13px;padding:15px;margin-top:17px;font-weight:800;font-size:15px}.primary{background:linear-gradient(90deg,#dca64b,#f0c36c);color:#17131b}
+button:disabled{opacity:.6}
 .result{margin-top:16px;border:1px dashed #4b4559;border-radius:15px;padding:18px;text-align:center}.empty-icon{font-size:30px;color:var(--accent)}.result strong{display:block;margin-top:6px}.result p{margin-bottom:0}.result .direction{font-size:24px;font-weight:900}.score{font-size:35px;color:var(--accent);font-weight:900;margin:8px}
 .methods{display:flex;flex-wrap:wrap;gap:8px}.methods span{border:1px solid #4a3b60;background:#282238;color:#c9a9f2;padding:8px 10px;border-radius:9px;font-size:12px}.note{font-size:11px}.history{color:var(--muted);font-size:13px;padding:12px;background:#10121b;border-radius:12px}
 .bottom{position:sticky;bottom:0;display:flex;justify-content:space-around;background:#0e1019eF;border-top:1px solid var(--line);padding:13px 0 calc(9px + env(safe-area-inset-bottom));margin:14px -16px 0}
 .bottom a{color:var(--muted);text-decoration:none;text-align:center;font-size:22px}.bottom small{display:block;font-size:10px;margin-top:3px}.bottom .active{color:var(--accent)}footer{text-align:center;color:#77798b;font-size:10px;padding:12px}
+.why{text-align:left;color:var(--muted);font-size:13px;padding-left:18px}
+.tf{text-align:left;border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:10px}
+.tf.hit{border-color:var(--gold)}
+.tfhead{display:flex;justify-content:space-between;font-size:14px}
+.tf small{color:var(--muted);display:block;margin-top:6px;line-height:1.4}
