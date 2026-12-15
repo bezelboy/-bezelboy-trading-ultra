@@ -2,7 +2,7 @@ const express = require("express");
 const cors = require("cors");
 const fs = require("fs");
 const path = require("path");
-const { analyze } = require("./engine");
+const { analyze, backtest } = require("./engine");
 
 const app = express();
 app.use(cors());
@@ -42,13 +42,13 @@ function normalizeSymbol(raw) {
 
 // ---------- market data (Twelve Data) with a short cache ----------
 const cache = new Map();
-async function getCandles(symbol, interval) {
-  const key = symbol + "|" + interval;
+async function getCandles(symbol, interval, size = 200, ttlMs = 45e3) {
+  const key = symbol + "|" + interval + "|" + size;
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < 45e3) return hit.candles;
+  if (hit && Date.now() - hit.at < ttlMs) return hit.candles;
 
   const url = "https://api.twelvedata.com/time_series?" + new URLSearchParams({
-    symbol, interval, outputsize: "200", timezone: "UTC", apikey: API_KEY
+    symbol, interval, outputsize: String(size), timezone: "UTC", apikey: API_KEY
   });
   const res = await fetch(url);
   const json = await res.json();
@@ -86,15 +86,25 @@ async function resolveOutcomes() {
   saveHistory();
 }
 
-function stats() {
-  const done = history.filter(h => h.outcome === "WIN" || h.outcome === "LOSS");
+function summarize(list) {
+  const done = list.filter(h => h.outcome === "WIN" || h.outcome === "LOSS");
   const wins = done.filter(h => h.outcome === "WIN").length;
   return {
-    totalSignals: history.length,
+    totalSignals: list.length,
     resolved: done.length,
-    pending: history.filter(h => !h.outcome).length,
+    pending: list.filter(h => !h.outcome).length,
     wins, losses: done.length - wins,
     winRate: done.length ? Math.round((wins / done.length) * 1000) / 10 : null
+  };
+}
+
+function stats() {
+  return {
+    ...summarize(history),
+    byTier: {
+      strong: summarize(history.filter(h => h.tier === "STRONG")),
+      weak: summarize(history.filter(h => h.tier === "WEAK"))
+    }
   };
 }
 
@@ -125,21 +135,35 @@ app.get("/api/signal", async (req, res) => {
       });
     }
 
-    const result = analyze(candles);
+    // The engine analyzes CLOSED candles only and drops the still-forming one.
+    const result = analyze(candles, { interval });
     if (!result.ok) return res.status(200).json({ symbol: sym.symbol, interval, direction: "NO DATA", score: 0, error: result.error });
+    if (result.stale) {
+      return res.status(200).json({
+        symbol: sym.symbol, interval, direction: "NO DATA", score: 0,
+        error: result.reasons[0],
+        dataTimestamp: new Date(last.t).toISOString()
+      });
+    }
 
+    // Entry is the latest traded price (the forming candle), not the older closed-candle close.
+    const livePrice = last.c;
     const now = Date.now();
     const expiresAt = now + INTERVALS[interval];
     const payload = {
       symbol: sym.symbol, interval,
       direction: result.direction,
+      tier: result.tier,
       score: result.score,
       scoreMeaning: "Agreement between analysis methods. Not a win probability.",
-      price: result.price,
-      entryPrice: result.price,
+      price: livePrice,
+      entryPrice: livePrice,
+      signalCandleClose: result.price,
       expiration: new Date(expiresAt).toISOString(),
       timestamp: new Date(now).toISOString(),
       dataTimestamp: new Date(last.t).toISOString(),
+      analyzedCandleTime: new Date(result.candleTime).toISOString(),
+      dataAgeMinutes: result.dataAgeMinutes,
       reasons: result.reasons,
       votes: result.votes,
       indicators: result.indicators,
@@ -149,14 +173,53 @@ app.get("/api/signal", async (req, res) => {
     if ((result.direction === "BUY" || result.direction === "SELL") &&
         !history.some(h => !h.outcome && h.symbol === sym.symbol && h.interval === interval)) {
       history.push({
-        id: now, symbol: sym.symbol, interval, direction: result.direction, score: result.score,
-        entryPrice: result.price, createdAt: now, expiresAt
+        id: now, symbol: sym.symbol, interval, direction: result.direction, tier: result.tier, score: result.score,
+        entryPrice: livePrice, createdAt: now, expiresAt
       });
       saveHistory();
     }
     res.json(payload);
   } catch (err) {
     res.status(502).json({ error: err.message || "Analysis service error.", direction: "NO DATA" });
+  }
+});
+
+// Replays the engine's rules over real historical candles from Twelve Data.
+// Example: /api/backtest?symbol=EUR/USD&interval=15min
+// Optional: &horizon=8 (candles to hold) &tp=1.5 &sl=1 (ATR multiples)
+app.get("/api/backtest", async (req, res) => {
+  try {
+    if (!API_KEY) return res.status(503).json({ error: "Market data key is not configured on the server." });
+
+    const sym = normalizeSymbol(req.query.symbol || req.query.asset);
+    if (sym.error) return res.status(422).json({ error: sym.error });
+    const interval = normalizeInterval(req.query.interval || req.query.timeframe);
+    if (!interval) return res.status(422).json({ error: "That timeframe is not supported yet." });
+
+    const num = (v, def, lo, hi) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : def;
+    };
+    const horizon = Math.round(num(req.query.horizon, 8, 1, 50));
+    const tpAtr = num(req.query.tp, 1.5, 0.25, 10);
+    const slAtr = num(req.query.sl, 1, 0.25, 10);
+
+    // Long history, cached for 10 minutes so repeat runs don't use up data credits.
+    const all = await getCandles(sym.symbol, interval, 5000, 10 * 60e3);
+    // Drop the newest candle in case it is still forming.
+    const candles = all.slice(0, -1);
+
+    const result = backtest(candles, { horizon, tpAtr, slAtr });
+    if (!result.ok) return res.status(200).json(result);
+
+    res.json({
+      symbol: sym.symbol, interval,
+      from: new Date(candles[0].t).toISOString(),
+      to: new Date(candles[candles.length - 1].t).toISOString(),
+      ...result
+    });
+  } catch (err) {
+    res.status(502).json({ error: err.message || "Backtest error." });
   }
 });
 
