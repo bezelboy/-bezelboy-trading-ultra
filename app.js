@@ -1,6 +1,6 @@
 // Set this to your deployed backend URL after the API is hosted.
 // Example: const API_BASE = "https://your-backend.example.com";
-const API_BASE = "";
+const API_BASE = "https://bezelboy-trading-ultra.onrender.com";
 
 const tg = window.Telegram?.WebApp;
 if (tg) {
