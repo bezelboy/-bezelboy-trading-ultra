@@ -688,9 +688,12 @@ function registerLearner(app, deps) {
       const resolvesAt = now + IV_MS[interval];
       const direction = r.up ? "UP" : "DOWN";
       const ev = r.evalResult;
-      const confidentOk = ev && ev.ok && ev.confidentCalls.edgeDemonstrated && r.confidence >= 0.55;
-      const grade = ev && ev.ok && ev.edgeDemonstrated ? "EDGE DEMONSTRATED"
-        : confidentOk ? "CONFIDENT CALL (edge shown on unseen data)" : "LEAN ONLY (no demonstrated edge)";
+      // The edge was measured on unseen data, and low-confidence calls (under 55%) did not show one,
+      // so a near-coin-flip call is never labeled as an edge even when the market overall tested well.
+      const edgeSeen = ev && ev.ok && (ev.edgeDemonstrated || ev.confidentCalls.edgeDemonstrated);
+      const grade = !edgeSeen ? "LEAN ONLY (no demonstrated edge)"
+        : r.confidence >= 0.55 ? "EDGE DEMONSTRATED (confident call)"
+        : "LEAN ONLY (low confidence, near a coin flip)";
 
       const recent = log.find(p => p.symbol === symbol && p.interval === interval && now - p.askedAt < 60e3);
       if (!recent) {
