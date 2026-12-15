@@ -206,3 +206,81 @@ function renderScanAll(found, watching, quiet, failed, done, total) {
     ${failed.length ? `<p>Could not scan: ${escapeHtml(failed.join("; "))}</p>` : ""}
     <p>Same strict rules everywhere. Watch only means a setup is possible, not confirmed. Paper-test first.</p>`;
 }
+
+// ---- Predict: ABOVE or BELOW the current price when the timeframe ends ---------
+// Button, result box and scoreboard are created here, so index.html needs no changes.
+let predictButton = document.getElementById("predict");
+let predictResult = document.getElementById("predictResult");
+let predictBoard = document.getElementById("predictBoard");
+if (!predictButton && result) {
+  predictButton = document.createElement("button");
+  predictButton.id = "predict";
+  predictButton.className = "primary";
+  predictButton.textContent = "Predict price direction";
+  predictResult = document.createElement("div");
+  predictResult.id = "predictResult";
+  predictResult.className = "result";
+  predictResult.setAttribute("aria-live", "polite");
+  predictResult.innerHTML = `<strong>No prediction yet</strong><p>Pick an instrument and timeframe, then tap Predict. It says whether price will be above or below the current price when that timeframe ends, and shows how the model scored on real unseen data.</p>`;
+  predictBoard = document.createElement("div");
+  predictBoard.id = "predictBoard";
+  predictBoard.className = "result";
+  predictBoard.innerHTML = `<strong>Live scoreboard</strong><p>Loading…</p>`;
+  result.after(predictButton, predictResult, predictBoard);
+}
+
+function ciText(ci) { return ci && ci[0] != null ? ` (95% range ${ci[0]}-${ci[1]}%)` : ""; }
+
+async function loadBoard() {
+  if (!predictBoard) return;
+  try {
+    const response = await fetch(API_BASE + "/api/predictions");
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Scoreboard unavailable");
+    const o = data.scoreboard.overall;
+    const rows = Object.entries(data.scoreboard.byTimeframe).map(([iv, t]) =>
+      `<li>${escapeHtml(iv)}: ${t.wins}W / ${t.losses}L${t.hitRatePct != null ? " · " + t.hitRatePct + "%" : ""}${t.pending ? " · " + t.pending + " pending" : ""}</li>`).join("");
+    predictBoard.innerHTML = `<strong>Live scoreboard</strong>
+      <p>${o.resolved
+        ? `${o.wins} wins / ${o.losses} losses = ${escapeHtml(o.hitRatePct)}%${escapeHtml(ciText(o.ci95))}`
+        : "No finished predictions yet."}
+      ${o.pending ? `<br>${o.pending} waiting for their time to end` : ""}</p>
+      ${rows ? `<ul class="why">${rows}</ul>` : ""}
+      <p>Each prediction is checked against the real price when its time is up. Needs ~100 finished predictions to mean much. 50% is a coin flip.</p>`;
+  } catch (e) {
+    predictBoard.innerHTML = `<strong>Live scoreboard</strong><p>${escapeHtml(e.message)}</p>`;
+  }
+}
+
+if (predictButton) predictButton.addEventListener("click", async () => {
+  const symbol = document.getElementById("asset").value;
+  const interval = document.getElementById("interval").value;
+  try {
+    const d = await callApi(
+      `/api/predict?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}`,
+      predictButton, "Predict price direction", "Training on real history…"
+    );
+    if (d.direction === "NO DATA") {
+      predictResult.innerHTML = `<strong>NO DATA</strong><p>${escapeHtml(d.error || "No prediction made.")}</p>`;
+      return;
+    }
+    const m = d.modelTest;
+    const test = m && m.ok
+      ? `<p>On ${escapeHtml(m.unseenSamples)} unseen candles this model was right ${escapeHtml(m.unseenAccuracyPct)}% of the time${escapeHtml(ciText(m.ci95))}. Coin flip = 50%.</p>`
+      : "";
+    const reasons = (d.reasons || []).map(x => `<li>${escapeHtml(x)}</li>`).join("");
+    predictResult.innerHTML = `
+      <div class="direction">${escapeHtml(d.direction)}</div>
+      <strong>${escapeHtml(d.symbol)} · ${escapeHtml(d.interval)} · ${escapeHtml(d.confidencePct)}% model confidence</strong>
+      <p>Price now: ${escapeHtml(d.currentPrice)}<br>${escapeHtml(d.direction === "UP" ? "Expected ABOVE" : "Expected BELOW")} that price at ${escapeHtml(new Date(d.resolvesAt).toLocaleTimeString())}</p>
+      <p><b>${escapeHtml(d.grade)}</b><br>${escapeHtml(d.verdict)}</p>
+      ${test}
+      ${reasons ? `<ul class="why">${reasons}</ul>` : ""}
+      <p>${d.logged ? "Logged to the live scoreboard." : "Already logged a moment ago."} Not a guarantee. Paper-test first.</p>`;
+  } catch (error) {
+    predictResult.innerHTML = `<strong>NO PREDICTION</strong><p>${escapeHtml(error.message)}</p>`;
+  }
+  loadBoard();
+});
+
+loadBoard();

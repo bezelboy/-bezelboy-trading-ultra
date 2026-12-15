@@ -4,6 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { analyze, backtest, research, DEFAULTS } = require("./engine");
 const { registerScan } = require("./scan");
+const { registerPredict } = require("./predict");
 
 const app = express();
 app.use(cors());
@@ -228,6 +229,11 @@ app.get("/api/signal", async (req, res) => {
 // Scans several timeframes with the same strict rules (see scan.js). Example:
 //   /api/scan?symbol=EUR/USD
 registerScan(app, { apiKey: API_KEY, getCandles, normalizeSymbol });
+
+// Predicts whether price will be ABOVE or BELOW the current price when the timeframe ends,
+// scores the model on unseen data, and keeps a live scoreboard (see predict.js). Example:
+//   /api/predict?symbol=EUR/USD&interval=5min
+registerPredict(app, { apiKey: API_KEY, getCandles, normalizeSymbol, normalizeInterval });
 
 // Replays the engine's rules over real historical candles from Twelve Data.
 // Example: /api/backtest?symbol=EUR/USD&interval=15min
