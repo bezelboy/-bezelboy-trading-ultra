@@ -5,6 +5,7 @@ const path = require("path");
 const { analyze, backtest, research, DEFAULTS } = require("./engine");
 const { registerScan } = require("./scan");
 const { registerPredict } = require("./predict");
+const { registerLearner } = require("./learner");
 
 const app = express();
 app.use(cors());
@@ -229,6 +230,11 @@ app.get("/api/signal", async (req, res) => {
 // Scans several timeframes with the same strict rules (see scan.js). Example:
 //   /api/scan?symbol=EUR/USD
 registerScan(app, { apiKey: API_KEY, getCandles, normalizeSymbol });
+
+// Learning layer (see learner.js). Registered BEFORE registerPredict on purpose: it takes over
+// /api/predict and /api/predictions (same response fields, plus strategies and learning info)
+// and adds /api/learning. Example: /api/learning?symbol=EUR/USD&interval=5min
+registerLearner(app, { apiKey: API_KEY, getCandles, normalizeSymbol, normalizeInterval });
 
 // Predicts whether price will be ABOVE or BELOW the current price when the timeframe ends,
 // scores the model on unseen data, and keeps a live scoreboard (see predict.js). Example:
