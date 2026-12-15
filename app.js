@@ -17,7 +17,6 @@ function escapeHtml(value) {
 }
 
 // ---- Engine status banner -------------------------------------------------
-// The banner text lives in index.html. Find it by its text and keep it current.
 function findBanner() {
   const byId = document.getElementById("connection");
   if (byId) return byId;
@@ -54,7 +53,6 @@ async function checkEngine(attempt = 1) {
 checkEngine();
 
 // ---- API helper -----------------------------------------------------------
-// Calls the backend, shows a wake-up hint if it is slow (free Render plan sleeps).
 async function callApi(path, button, idleText, busyText) {
   button.disabled = true;
   button.textContent = busyText;
@@ -101,6 +99,20 @@ if (analyzeButton) analyzeButton.addEventListener("click", async () => {
 });
 
 // ---- Scan all timeframes --------------------------------------------------
+function tfRows(timeframes) {
+  return timeframes.map(t => {
+    const isTrade = t.direction === "BUY" || t.direction === "SELL";
+    const label = isTrade ? `${t.direction}${t.tier ? " · " + t.tier : ""}${t.mode ? " · " + t.mode : ""}`
+      : (t.watch ? "WATCH ONLY" : t.direction);
+    const why = t.watch && t.watchReason ? t.watchReason : (t.note || "");
+    return `<div class="tf ${isTrade ? "hit" : ""}">
+      <div class="tfhead"><b>${escapeHtml(t.interval)}</b><span>${escapeHtml(label)}</span></div>
+      <small>${escapeHtml(why)}</small>
+      ${planHtml(t.plan)}
+    </div>`;
+  }).join("");
+}
+
 if (scanButton) scanButton.addEventListener("click", async () => {
   const symbol = document.getElementById("asset").value;
   try {
@@ -111,17 +123,86 @@ if (scanButton) scanButton.addEventListener("click", async () => {
     const headline = d.found > 0
       ? `${d.found} of ${d.timeframes.length} timeframes have a valid setup`
       : "No timeframe has a valid setup right now";
-    const rows = d.timeframes.map(t => {
-      const isTrade = t.direction === "BUY" || t.direction === "SELL";
-      const label = isTrade ? `${t.direction}${t.tier ? " · " + t.tier : ""}${t.mode ? " · " + t.mode : ""}` : t.direction;
-      return `<div class="tf ${isTrade ? "hit" : ""}">
-        <div class="tfhead"><b>${escapeHtml(t.interval)}</b><span>${escapeHtml(label)}</span></div>
-        <small>${escapeHtml(t.note || "")}</small>
-        ${planHtml(t.plan)}
-      </div>`;
-    }).join("");
-    scanResult.innerHTML = `<strong>${escapeHtml(headline)}</strong>${rows}<p>${escapeHtml(d.note || "")}</p>`;
+    scanResult.innerHTML = `<strong>${escapeHtml(headline)}</strong>${tfRows(d.timeframes)}<p>${escapeHtml(d.note || "")}</p>`;
   } catch (error) {
     scanResult.innerHTML = `<strong>SCAN FAILED</strong><p>${escapeHtml(error.message)}</p>`;
   }
 });
+
+// ---- Scan every instrument ------------------------------------------------
+// Button and result box are created here, so index.html needs no changes.
+let scanAllButton = document.getElementById("scanAll");
+let scanAllResult = document.getElementById("scanAllResult");
+if (!scanAllButton && scanResult) {
+  scanAllButton = document.createElement("button");
+  scanAllButton.id = "scanAll";
+  scanAllButton.className = "primary";
+  scanAllButton.textContent = "Scan all instruments";
+  scanAllResult = document.createElement("div");
+  scanAllResult.id = "scanAllResult";
+  scanAllResult.className = "result";
+  scanAllResult.setAttribute("aria-live", "polite");
+  scanAllResult.innerHTML = `<strong>No full scan yet</strong><p>Checks every instrument in the list on 5m, 15m, 30m and 1h, one at a time, with the same strict rules. It can take a few minutes.</p>`;
+  scanResult.after(scanAllButton, scanAllResult);
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+if (scanAllButton) scanAllButton.addEventListener("click", async () => {
+  const symbols = Array.from(document.querySelectorAll("#asset option")).map(o => o.value);
+  const found = [], watching = [], quiet = [], failed = [];
+  scanAllButton.disabled = true;
+  try {
+    for (let i = 0; i < symbols.length; i++) {
+      const sym = symbols[i];
+      scanAllButton.textContent = `Scanning ${sym} (${i + 1}/${symbols.length})…`;
+      let d = null;
+      for (let attempt = 0; attempt < 2 && !d; attempt++) {
+        try {
+          const response = await fetch(API_BASE + "/api/scan?symbol=" + encodeURIComponent(sym));
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error || "Scan failed");
+          // Provider rate limit shows up as ERROR rows: wait a minute and retry once.
+          if (data.timeframes.some(t => t.direction === "ERROR") && attempt === 0) {
+            scanAllButton.textContent = `Rate limit, waiting 60s (${sym})…`;
+            await sleep(62000);
+            scanAllButton.textContent = `Scanning ${sym} (${i + 1}/${symbols.length})…`;
+            continue;
+          }
+          d = data;
+        } catch (e) {
+          if (attempt === 1) failed.push(`${sym}: ${e.message}`);
+          else await sleep(3000);
+        }
+      }
+      if (!d) continue;
+      if (d.found > 0) found.push(d);
+      else if (d.watching > 0) watching.push(d);
+      else quiet.push(sym);
+      // Show progress as it comes in.
+      renderScanAll(found, watching, quiet, failed, i + 1, symbols.length);
+    }
+    renderScanAll(found, watching, quiet, failed, symbols.length, symbols.length);
+  } finally {
+    scanAllButton.disabled = false;
+    scanAllButton.textContent = "Scan all instruments";
+  }
+});
+
+function renderScanAll(found, watching, quiet, failed, done, total) {
+  const section = (title, list, onlyHits) => list.length
+    ? `<h4>${escapeHtml(title)}</h4>` + list.map(d =>
+        `<div><b>${escapeHtml(d.symbol)}</b>${tfRows(d.timeframes.filter(t => onlyHits
+          ? (t.direction === "BUY" || t.direction === "SELL") : t.watch))}</div>`).join("")
+    : "";
+  const head = found.length
+    ? `${found.length} instrument${found.length > 1 ? "s" : ""} with a valid setup`
+    : "No instrument has a valid setup so far";
+  scanAllResult.innerHTML = `<strong>${escapeHtml(head)}</strong>
+    <p>Checked ${done} of ${total}.</p>
+    ${section("Valid setups", found, true)}
+    ${section("Watch only (not signals)", watching, false)}
+    ${quiet.length ? `<p>Nothing close: ${escapeHtml(quiet.join(", "))}</p>` : ""}
+    ${failed.length ? `<p>Could not scan: ${escapeHtml(failed.join("; "))}</p>` : ""}
+    <p>Same strict rules everywhere. Watch only means a setup is possible, not confirmed. Paper-test first.</p>`;
+}

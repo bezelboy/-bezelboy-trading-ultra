@@ -9,7 +9,7 @@ const SCAN_FRAMES = ["5min", "15min", "30min", "1h"];
 // Instruments used when ?symbols=all. Edit to match the list in your dashboard dropdown.
 const SCAN_SYMBOLS = [
   "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD",
-  "USD/CHF", "NZD/USD", "EUR/JPY", "BTC/USD"
+  "BTC/USD", "ETH/USD", "AAPL", "MSFT"
 ];
 
 // Plain-English reason for waiting, based on what the engine actually measured.
