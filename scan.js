@@ -1,9 +1,16 @@
-// scan.js - checks several timeframes with the SAME engine rules as /api/signal.
-// No thresholds are loosened here, so a BUY/SELL from the scan is as strict as a single check.
+// scan.js - checks several timeframes (and optionally several instruments) with the SAME engine
+// rules as /api/signal. No thresholds are loosened here, so a BUY/SELL from the scan is exactly as
+// strict as a single check. The "watch" flag is information only and is never a signal.
 const { analyze, DEFAULTS } = require("./engine");
 
-// Edit this list to change which timeframes are scanned (keep it short: free data plans are rate limited).
+// Edit to change which timeframes are scanned (free data plans are rate limited).
 const SCAN_FRAMES = ["5min", "15min", "30min", "1h"];
+
+// Instruments used when ?symbols=all. Edit to match the list in your dashboard dropdown.
+const SCAN_SYMBOLS = [
+  "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD",
+  "USD/CHF", "NZD/USD", "EUR/JPY", "BTC/USD"
+];
 
 // Plain-English reason for waiting, based on what the engine actually measured.
 function whyWaiting(res) {
@@ -21,71 +28,128 @@ function whyWaiting(res) {
     "+, reversion setups need " + DEFAULTS.adxRange + " or less.";
 }
 
+// "Close to a setup" = the market is in a regime where a setup is possible, but the strict rules
+// have not all confirmed. Watch only: it does not change the rules and is not a signal.
+function watchInfo(res, missedEntry) {
+  const ind = res.indicators || {};
+  const ax = ind.adx;
+  if (missedEntry) return { watch: true, watchReason: "Setup fired but the entry was missed. Wait for the next one." };
+  if (ax == null) return { watch: false };
+  if (ax >= DEFAULTS.adxTrend) {
+    return { watch: true, watchReason: "Trending (ADX " + ax.toFixed(0) + "). Waiting for EMAs, MACD and RSI to agree." };
+  }
+  if (ax <= DEFAULTS.adxRange && ind.bollingerPctB != null) {
+    const b = ind.bollingerPctB;
+    if (b <= 0.15) return { watch: true, watchReason: "Ranging, price near the lower band (%B " + b.toFixed(2) + "). Waiting for stochastic to turn up." };
+    if (b >= 0.85) return { watch: true, watchReason: "Ranging, price near the upper band (%B " + b.toFixed(2) + "). Waiting for stochastic to turn down." };
+  }
+  return { watch: false };
+}
+
+async function scanOne(deps, symbol) {
+  const timeframes = [];
+  for (const interval of SCAN_FRAMES) {
+    try {
+      const candles = await deps.getCandles(symbol, interval);
+      const last = candles[candles.length - 1];
+      const r = analyze(candles, { interval });
+      if (!r.ok) { timeframes.push({ interval, direction: "NO DATA", note: r.error }); continue; }
+      if (r.stale) { timeframes.push({ interval, direction: "NO DATA", note: r.reasons[0] }); continue; }
+
+      let direction = r.direction;
+      let note = null;
+      let missed = false;
+      const atrV = r.atrAbs;
+      // Same "do not chase" rule as /api/signal.
+      if ((direction === "BUY" || direction === "SELL") && atrV &&
+          Math.abs(last.c - r.price) > DEFAULTS.maxGapAtr * atrV) {
+        direction = "NO TRADE";
+        missed = true;
+        note = "Entry missed: price already moved more than " + DEFAULTS.maxGapAtr + " ATR from the signal candle.";
+      }
+
+      const isTrade = direction === "BUY" || direction === "SELL";
+      const item = {
+        interval, direction,
+        tier: isTrade ? r.tier : null,
+        mode: isTrade ? r.mode : null,
+        adx: r.indicators && r.indicators.adx != null ? +r.indicators.adx.toFixed(1) : null,
+        note: isTrade ? r.reasons[0] : (note || whyWaiting(r)),
+        watch: false,
+        watchReason: null,
+        plan: null
+      };
+      if (!isTrade) Object.assign(item, watchInfo(r, missed));
+      if (isTrade && atrV) {
+        const sign = direction === "BUY" ? 1 : -1;
+        const p = last.c;
+        item.entryPrice = p;
+        item.plan = {
+          takeProfit: +(p + sign * DEFAULTS.tpAtr * atrV).toFixed(6),
+          stopLoss: +(p - sign * DEFAULTS.slAtr * atrV).toFixed(6),
+          maxHoldCandles: DEFAULTS.horizon,
+          breakevenWinRatePct: +((DEFAULTS.slAtr / (DEFAULTS.slAtr + DEFAULTS.tpAtr)) * 100).toFixed(1)
+        };
+      }
+      timeframes.push(item);
+    } catch (e) {
+      timeframes.push({ interval, direction: "ERROR", note: e.message || "Scan error." });
+    }
+  }
+  return {
+    symbol,
+    found: timeframes.filter(x => x.direction === "BUY" || x.direction === "SELL").length,
+    watching: timeframes.filter(x => x.watch).length,
+    timeframes
+  };
+}
+
+const NOTE = "Same strict rules on every timeframe. 'None right now' is a valid result. " +
+  "'Watch' means a setup is possible but not confirmed; it is not a signal. " +
+  "This scan does not prove an edge; use /api/research for that.";
+
 // deps: { apiKey, getCandles, normalizeSymbol }
+// Usage:
+//   /api/scan?symbol=EUR/USD                      one instrument (same response shape as before, plus watch fields)
+//   /api/scan?symbols=EUR/USD,GBP/USD             several instruments
+//   /api/scan?symbols=all                         every instrument in SCAN_SYMBOLS
 function registerScan(app, deps) {
   app.get("/api/scan", async (req, res) => {
     try {
       if (!deps.apiKey) return res.status(503).json({ error: "Market data key is not configured on the server." });
-      const sym = deps.normalizeSymbol(req.query.symbol || req.query.asset);
-      if (sym.error) return res.status(422).json({ error: sym.error });
 
-      const timeframes = [];
-      for (const interval of SCAN_FRAMES) {
-        try {
-          const candles = await deps.getCandles(sym.symbol, interval);
-          const last = candles[candles.length - 1];
-          const r = analyze(candles, { interval });
-          if (!r.ok) { timeframes.push({ interval, direction: "NO DATA", note: r.error }); continue; }
-          if (r.stale) { timeframes.push({ interval, direction: "NO DATA", note: r.reasons[0] }); continue; }
-
-          let direction = r.direction;
-          let note = null;
-          const atrV = r.atrAbs;
-          // Same "do not chase" rule as /api/signal.
-          if ((direction === "BUY" || direction === "SELL") && atrV &&
-              Math.abs(last.c - r.price) > DEFAULTS.maxGapAtr * atrV) {
-            direction = "NO TRADE";
-            note = "Entry missed: price already moved more than " + DEFAULTS.maxGapAtr + " ATR from the signal candle.";
-          }
-
-          const isTrade = direction === "BUY" || direction === "SELL";
-          const item = {
-            interval, direction,
-            tier: isTrade ? r.tier : null,
-            mode: isTrade ? r.mode : null,
-            adx: r.indicators && r.indicators.adx != null ? +r.indicators.adx.toFixed(1) : null,
-            note: isTrade ? r.reasons[0] : (note || whyWaiting(r)),
-            plan: null
-          };
-          if (isTrade && atrV) {
-            const sign = direction === "BUY" ? 1 : -1;
-            const p = last.c;
-            item.entryPrice = p;
-            item.plan = {
-              takeProfit: +(p + sign * DEFAULTS.tpAtr * atrV).toFixed(6),
-              stopLoss: +(p - sign * DEFAULTS.slAtr * atrV).toFixed(6),
-              maxHoldCandles: DEFAULTS.horizon,
-              breakevenWinRatePct: +((DEFAULTS.slAtr / (DEFAULTS.slAtr + DEFAULTS.tpAtr)) * 100).toFixed(1)
-            };
-          }
-          timeframes.push(item);
-        } catch (e) {
-          timeframes.push({ interval, direction: "ERROR", note: e.message || "Scan error." });
+      const multiRaw = req.query.symbols;
+      if (multiRaw) {
+        const raw = String(multiRaw).toLowerCase() === "all"
+          ? SCAN_SYMBOLS
+          : String(multiRaw).split(",").map(s => s.trim()).filter(Boolean).slice(0, 12);
+        const symbols = [];
+        for (const s of raw) {
+          const sym = deps.normalizeSymbol(s);
+          if (!sym.error && !symbols.includes(sym.symbol)) symbols.push(sym.symbol);
         }
+        if (!symbols.length) return res.status(422).json({ error: "No valid instruments in the list." });
+
+        const results = [];
+        for (const symbol of symbols) results.push(await scanOne(deps, symbol)); // one at a time, easy on rate limits
+        return res.json({
+          scannedAt: new Date().toISOString(),
+          instruments: results.length,
+          found: results.reduce((n, r) => n + r.found, 0),
+          watching: results.reduce((n, r) => n + r.watching, 0),
+          results,
+          note: NOTE
+        });
       }
 
-      const found = timeframes.filter(x => x.direction === "BUY" || x.direction === "SELL").length;
-      res.json({
-        symbol: sym.symbol,
-        scannedAt: new Date().toISOString(),
-        found,
-        timeframes,
-        note: "Same strict rules on every timeframe. 'None right now' is a valid result. This scan does not prove an edge; use /api/research for that."
-      });
+      const sym = deps.normalizeSymbol(req.query.symbol || req.query.asset);
+      if (sym.error) return res.status(422).json({ error: sym.error });
+      const one = await scanOne(deps, sym.symbol);
+      res.json({ ...one, scannedAt: new Date().toISOString(), note: NOTE });
     } catch (err) {
       res.status(502).json({ error: err.message || "Scan error." });
     }
   });
 }
 
-module.exports = { registerScan, SCAN_FRAMES };
+module.exports = { registerScan };
