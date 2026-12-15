@@ -8,7 +8,7 @@
 //  - Entry timing: signals are generated on a CLOSED candle and the trade is entered at the
 //    NEXT candle's open. Backtest does the same, pays the spread, and skips signals whose
 //    entry price has already gapped away (stale).
-//  - backtest() now includes spread and supports a date slice.
+//  - backtest() includes spread and supports a date slice.
 //  - research(): walk-forward test. Picks settings on the first 60% of history, scores them
 //    on the unseen last 40%, and compares against a random-entry baseline.
 //
@@ -16,14 +16,14 @@
 // still lose money. research() reports win rate AND average R per trade after spread.
 
 const DEFAULTS = {
-  tpAtr: 1,        // take-profit distance in ATRs
-  slAtr: 1.5,      // stop-loss distance in ATRs  (break-even win rate = sl/(sl+tp) = 60%)
-  horizon: 8,      // max candles to hold
-  adxTrend: 25,    // ADX at/above this = trending market
-  adxRange: 20,    // ADX at/below this = ranging market
-  maxGapAtr: 0.5,  // skip if next open is more than this many ATRs from the signal close
-  window: 200,     // candles of history fed to the indicators
-  spread: 0        // spread in PRICE units (e.g. 0.00012 for EUR/USD). Set this for real tests.
+  tpAtr: 1,
+  slAtr: 1.5,
+  horizon: 8,
+  adxTrend: 25,
+  adxRange: 20,
+  maxGapAtr: 0.5,
+  window: 200,
+  spread: 0
 };
 
 // ---------- indicators ----------
@@ -138,13 +138,16 @@ function adx(candles, period = 14) {
 
 // ---------- time helpers ----------
 
-// Candle time -> epoch ms (UTC). Accepts ms/seconds numbers or "YYYY-MM-DD HH:MM:SS" strings.
+// Candle time -> epoch ms (UTC). Accepts ms/seconds numbers or date strings.
 function toMs(t) {
   if (typeof t === "number") return t < 1e12 ? t * 1000 : t;
   if (typeof t === "string") {
-    const hasZone = /[zZ]$|[+-]\d\d:?\d\d$/.test(t) && t.includes("T");
-    const s = hasZone ? t : t.trim().replace(" ", "T") + "Z";
-    const ms = Date.parse(s);
+    const value = t.trim();
+    // Preserve explicit ISO timezone offsets. Treat timezone-less timestamps as UTC.
+    const hasExplicitZone = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(value);
+    const withSeparator = value.includes("T") ? value : value.replace(" ", "T");
+    const normalized = hasExplicitZone ? withSeparator : withSeparator + "Z";
+    const ms = Date.parse(normalized);
     return Number.isNaN(ms) ? null : ms;
   }
   return null;
@@ -199,8 +202,7 @@ function analyzeCore(candles, userCfg = {}) {
   if (b) add("Bollinger", b.pctB > 0.6 ? 1 : b.pctB < 0.4 ? -1 : 0, `%B ${b.pctB.toFixed(2)}`);
   if (ax != null) add("ADX", 0, `ADX ${ax.toFixed(1)} (${ax >= cfg.adxTrend ? "trending" : ax <= cfg.adxRange ? "ranging" : "in-between"})`);
 
-  // Setup A - TREND CONTINUATION: EMAs aligned, MACD pushing the same way, RSI in the
-  // healthy zone (not exhausted), price not stretched outside the bands.
+  // Setup A - TREND CONTINUATION.
   let trendDir = 0;
   if (m && r != null && b) {
     const rising = m.hist >= (m.prevHist ?? m.hist), falling = m.hist <= (m.prevHist ?? m.hist);
@@ -208,7 +210,7 @@ function analyzeCore(candles, userCfg = {}) {
     if (aligned === -1 && m.hist < 0 && falling && r < 50 && r > 25 && b.pctB >= 0) trendDir = -1;
   }
 
-  // Setup B - RANGE REVERSION: price stretched to a band edge AND stochastic turning back.
+  // Setup B - RANGE REVERSION.
   let revDir = 0;
   if (b && s && r != null) {
     if (b.pctB < 0.05 && s.k < 25 && s.k > s.d && r < 40) revDir = 1;
@@ -245,10 +247,6 @@ function analyzeCore(candles, userCfg = {}) {
 }
 
 // ---------- live analysis: closed candles only + freshness + entry plan ----------
-//
-// opts.interval          e.g. "15min" (needed for closed-candle and freshness checks)
-// opts.now               epoch ms, defaults to Date.now()
-// opts.maxStaleIntervals how many intervals old the last closed candle may be (default 2)
 function analyze(candles, opts = {}) {
   if (!candles || candles.length < 61) {
     return { ok: false, error: "Not enough market data to analyze." };
@@ -265,7 +263,6 @@ function analyze(candles, opts = {}) {
   if (ivMin) {
     ivMs = ivMin * 60000;
     const lastStart = toMs(data[data.length - 1].t);
-    // If the last candle has not finished yet, drop it so signals never flip mid-candle.
     if (lastStart != null && now < lastStart + ivMs) {
       data = data.slice(0, -1);
       droppedForming = true;
@@ -302,7 +299,7 @@ function analyze(candles, opts = {}) {
     res.entry = {
       rule: "Enter at the next candle's open (or market, within that candle)",
       signalPrice: p,
-      skipIfPriceBeyond: +(p + sign * cfg.maxGapAtr * atrV).toFixed(6), // chasing: do not enter past this
+      skipIfPriceBeyond: +(p + sign * cfg.maxGapAtr * atrV).toFixed(6),
       takeProfit: +(p + sign * cfg.tpAtr * atrV).toFixed(6),
       stopLoss: +(p - sign * cfg.slAtr * atrV).toFixed(6),
       maxHoldCandles: cfg.horizon,
@@ -314,9 +311,6 @@ function analyze(candles, opts = {}) {
 }
 
 // ---------- backtest machinery ----------
-
-// Precompute indicator state once per candle (settings that only change thresholds/TP/SL
-// can then be re-simulated cheaply).
 function computeSignals(candles, window = DEFAULTS.window) {
   const out = new Array(candles.length).fill(null);
   for (let i = 59; i < candles.length; i++) {
@@ -325,7 +319,8 @@ function computeSignals(candles, window = DEFAULTS.window) {
   return out;
 }
 
-// getSignal(i) -> null | { sign, mode, tier, atr }.  Signal at close of i, entry at open of i+1.
+// getSignal(i) -> null | { sign, mode, tier, atr }. Signal at close of i, entry at open of i+1.
+// `to` is the inclusive final candle allowed for trade outcomes; signals must have a next candle.
 function simulate(candles, getSignal, cfg, from, to) {
   const trades = [];
   let i = Math.max(from, 59);
@@ -334,9 +329,9 @@ function simulate(candles, getSignal, cfg, from, to) {
     if (!sig || !sig.atr) { i++; continue; }
     const sign = sig.sign, atrV = sig.atr;
     const next = candles[i + 1];
-    // Stale/chasing check: entry price must still be near the signal price.
+    if (!next) { i++; continue; }
     if (Math.abs(next.o - candles[i].c) > cfg.maxGapAtr * atrV) { i++; continue; }
-    const fill = next.o + sign * cfg.spread; // buy at ask / sell at bid
+    const fill = next.o + sign * cfg.spread;
     const tp = fill + sign * cfg.tpAtr * atrV;
     const sl = fill - sign * cfg.slAtr * atrV;
     const last = Math.min(i + cfg.horizon, to);
@@ -345,7 +340,7 @@ function simulate(candles, getSignal, cfg, from, to) {
       const c = candles[j];
       const hitSL = sign > 0 ? c.l <= sl : c.h >= sl;
       const hitTP = sign > 0 ? c.h >= tp : c.l <= tp;
-      if (hitSL) { outcome = "loss"; R = -1; end = j; break; } // stop first if both touched
+      if (hitSL) { outcome = "loss"; R = -1; end = j; break; }
       if (hitTP) { outcome = "win"; R = cfg.tpAtr / cfg.slAtr; end = j; break; }
     }
     if (outcome === "timeout") {
@@ -353,7 +348,7 @@ function simulate(candles, getSignal, cfg, from, to) {
       R = Math.max(-1, Math.min(cfg.tpAtr / cfg.slAtr, raw));
     }
     trades.push({ t: candles[i].t, direction: sign > 0 ? "BUY" : "SELL", tier: sig.tier, mode: sig.mode, outcome, R });
-    i = end + 1; // trades do not overlap
+    i = end + 1;
   }
   return trades;
 }
@@ -380,10 +375,6 @@ function signalGetter(signals, cfg) {
 }
 
 // ---------- backtest ----------
-//
-// Replays the rules over history: signal on a closed candle, entry at the NEXT open, spread
-// paid, stale entries skipped, stop assumed first if both levels hit in one candle.
-// Pass opts.spread in price units (e.g. 0.00012 EUR/USD) for realistic results.
 function backtest(candles, opts = {}) {
   const cfg = { ...DEFAULTS, ...opts };
   if (!candles || candles.length < 60 + cfg.horizon + 5) {
@@ -407,20 +398,18 @@ function backtest(candles, opts = {}) {
 }
 
 // ---------- walk-forward research ----------
-
-function rng(seed) { // mulberry32, deterministic
+function rng(seed) {
   let a = seed >>> 0;
   return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-// Picks settings on the first trainFrac of history, then scores them ONCE on the unseen rest.
-// "edgeSurvived" is true only if the unseen part is profitable after spread, has enough trades,
-// and beats the 95th percentile of random entries using the same settings.
+// Settings are selected on training candles only, then evaluated once on unseen candles.
 function research(candles, opts = {}) {
   const base = { ...DEFAULTS, ...opts };
   const trainFrac = opts.trainFrac ?? 0.6;
@@ -429,9 +418,12 @@ function research(candles, opts = {}) {
   if (!candles || candles.length < 400) {
     return { ok: false, error: "Need at least ~400 candles for a meaningful walk-forward test." };
   }
+  if (!(trainFrac > 0 && trainFrac < 1)) {
+    return { ok: false, error: "trainFrac must be greater than 0 and less than 1." };
+  }
   const signals = computeSignals(candles, base.window);
   const split = Math.floor(candles.length * trainFrac);
-  const lastIdx = candles.length - 2; // need i+1 to exist
+  const lastIdx = candles.length - 1;
 
   const grid = [];
   for (const tpAtr of [0.5, 0.75, 1, 1.5])
@@ -440,10 +432,10 @@ function research(candles, opts = {}) {
         for (const horizon of [8, 16])
           grid.push({ ...base, tpAtr, slAtr, adxTrend, horizon });
 
-  // 1) choose on TRAIN only
+  // Training outcomes are capped at split - 1. No test-period candle can affect selection.
   let best = null;
   for (const cfg of grid) {
-    const tr = simulate(candles, signalGetter(signals, cfg), cfg, 59, split);
+    const tr = simulate(candles, signalGetter(signals, cfg), cfg, 59, split - 1);
     const s = summarize(tr, cfg);
     if (s.trades >= minTrades && (best === null || s.avgR > best.train.avgR)) best = { cfg, train: s };
   }
@@ -451,12 +443,11 @@ function research(candles, opts = {}) {
     return { ok: true, verdict: "Not enough signals in the training part to pick settings (too few setups, or too little history).", edgeSurvived: false };
   }
 
-  // 2) score on unseen TEST
+  // Test starts at split; its outcomes are contained entirely in the unseen test segment.
   const testTrades = simulate(candles, signalGetter(signals, best.cfg), best.cfg, split, lastIdx);
   const test = summarize(testTrades, best.cfg);
-  const testSpan = lastIdx - split;
+  const testSpan = lastIdx - split + 1;
 
-  // 3) random-entry baseline with the same settings and about the same trade frequency
   const rate = Math.min(0.5, (test.trades || 1) / Math.max(1, testSpan));
   const rand = rng(12345);
   const baseAvgR = [];
@@ -487,7 +478,7 @@ function research(candles, opts = {}) {
 
   return {
     ok: true,
-    candles: candles.length, trainCandles: split, testCandles: lastIdx - split,
+    candles: candles.length, trainCandles: split, testCandles: testSpan,
     chosenSettings: { tpAtr: best.cfg.tpAtr, slAtr: best.cfg.slAtr, adxTrend: best.cfg.adxTrend, horizon: best.cfg.horizon, spread: best.cfg.spread },
     breakevenWinRatePct: breakeven,
     train: best.train,
