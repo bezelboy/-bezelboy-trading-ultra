@@ -16,6 +16,44 @@ function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 
+// ---- Engine status banner -------------------------------------------------
+// The banner text lives in index.html. Find it by its text and keep it current.
+function findBanner() {
+  const byId = document.getElementById("connection");
+  if (byId) return byId;
+  return Array.from(document.querySelectorAll("body *")).find(
+    el => el.children.length === 0 && /signal engine/i.test(el.textContent || "")
+  ) || null;
+}
+
+function setBanner(text) {
+  const el = findBanner();
+  if (el) el.textContent = text;
+}
+
+async function checkEngine(attempt = 1) {
+  setBanner(attempt === 1
+    ? "Dashboard loaded · connecting to signal engine…"
+    : "Dashboard loaded · server waking up, retrying…");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 70000);
+  try {
+    const response = await fetch(API_BASE + "/api/health", { signal: controller.signal });
+    const data = await response.json();
+    if (!response.ok) throw new Error("bad response");
+    setBanner(data.marketDataConnected
+      ? "Dashboard loaded · signal engine connected"
+      : "Signal engine online · market data not connected");
+  } catch (_) {
+    if (attempt < 2) { checkEngine(attempt + 1); }
+    else { setBanner("Dashboard loaded · signal engine not reachable (tap Analyze to retry)"); }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+checkEngine();
+
+// ---- API helper -----------------------------------------------------------
 // Calls the backend, shows a wake-up hint if it is slow (free Render plan sleeps).
 async function callApi(path, button, idleText, busyText) {
   button.disabled = true;
@@ -39,7 +77,8 @@ function planHtml(p) {
   return `<p>Take profit: ${escapeHtml(p.takeProfit)}<br>Stop loss: ${escapeHtml(p.stopLoss)}<br>Max hold: ${escapeHtml(p.maxHoldCandles)} candles${until}<br>Break-even win rate: ${escapeHtml(p.breakevenWinRatePct)}%</p>`;
 }
 
-analyzeButton.addEventListener("click", async () => {
+// ---- Analyze one timeframe ------------------------------------------------
+if (analyzeButton) analyzeButton.addEventListener("click", async () => {
   const symbol = document.getElementById("asset").value;
   const interval = document.getElementById("interval").value;
   try {
@@ -61,7 +100,8 @@ analyzeButton.addEventListener("click", async () => {
   }
 });
 
-scanButton.addEventListener("click", async () => {
+// ---- Scan all timeframes --------------------------------------------------
+if (scanButton) scanButton.addEventListener("click", async () => {
   const symbol = document.getElementById("asset").value;
   try {
     const d = await callApi(
