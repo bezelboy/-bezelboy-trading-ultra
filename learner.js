@@ -31,7 +31,7 @@ const IV_MS = { "1min": 60e3, "5min": 300e3, "15min": 900e3, "30min": 1800e3, "4
 const HTF = { "1min": "15min", "5min": "1h", "15min": "1h", "30min": "4h", "45min": "4h", "1h": "4h" };
 const HTF_MS = { "15min": 900e3, "1h": 3600e3, "4h": 14400e3 };
 
-const LOG_FILE = path.join(__dirname, "learner-predictions.json");
+const LOG_FILE = path.join(process.env.DATA_DIR || __dirname, "learner-predictions.json"); // DATA_DIR = persistent disk, if you set one
 const BASE_N = 13; // predict.js feature count
 const EXPERTS = [
   "Liquidity sweep", "Structure break (BOS/CHoCH)", "Fair value gap retest", "Order block retest",
