@@ -35,7 +35,8 @@ const LOG_FILE = path.join(__dirname, "learner-predictions.json");
 const BASE_N = 13; // predict.js feature count
 const EXPERTS = [
   "Liquidity sweep", "Structure break (BOS/CHoCH)", "Fair value gap retest", "Order block retest",
-  "RSI divergence", "Candle pattern", "Trend continuation", "Mean-reversion extreme"
+  "RSI divergence", "Candle pattern", "Trend continuation", "Mean-reversion extreme",
+  "Fibonacci retracement", "Session range sweep", "Volatility squeeze breakout"
 ];
 const STAT_NAMES = EXPERTS.concat(["Higher-timeframe bias"]);
 const FEATURE_NAMES = base.FEATURE_NAMES.concat(EXPERTS, ["Higher-timeframe bias", "Hour-of-day bias"]);
@@ -111,6 +112,18 @@ function adxS(cs, p = 14) {
   for (let i = 2 * p; i < n; i++) { a = (a * (p - 1) + dxs[i]) / p; out[i] = a; }
   return out;
 }
+function bwS(c, p = 20) { // Bollinger bandwidth relative to price: low = squeeze
+  const out = new Array(c.length).fill(null);
+  for (let i = p - 1; i < c.length; i++) {
+    let m = 0;
+    for (let j = i - p + 1; j <= i; j++) m += c[j];
+    m /= p;
+    let v = 0;
+    for (let j = i - p + 1; j <= i; j++) v += (c[j] - m) ** 2;
+    out[i] = m ? 4 * Math.sqrt(v / p) / m : null;
+  }
+  return out;
+}
 function bbS(c, p = 20) {
   const out = new Array(c.length).fill(null);
   for (let i = p - 1; i < c.length; i++) {
@@ -146,9 +159,18 @@ function makeCtx(cs) {
     }
     lastPH[i] = lph; prevPH[i] = pph; lastPL[i] = lpl; prevPL[i] = ppl;
   }
+  // Asian-session range (00:00-07:00 UTC) of the same day, known only once the London session has started.
+  const asH = new Array(n).fill(null), asL = new Array(n).fill(null);
+  let curDay = -1, ah = -Infinity, al = Infinity, cnt = 0;
+  for (let i = 0; i < n; i++) {
+    const day = Math.floor(cs[i].t / 864e5), tod = cs[i].t - day * 864e5;
+    if (day !== curDay) { curDay = day; ah = -Infinity; al = Infinity; cnt = 0; }
+    if (tod < 7 * 36e5) { if (h[i] > ah) ah = h[i]; if (l[i] < al) al = l[i]; cnt++; }
+    else if (cnt >= 2 && tod < 17 * 36e5) { asH[i] = ah; asL[i] = al; }
+  }
   return {
-    n, o, h, l, c, lastPH, prevPH, lastPL, prevPL,
-    atr: atrS(cs), rsi: rsiS(c), e9: emaS(c, 9), e21: emaS(c, 21), e50: emaS(c, 50), adx: adxS(cs), bb: bbS(c)
+    n, o, h, l, c, lastPH, prevPH, lastPL, prevPL, asH, asL,
+    atr: atrS(cs), rsi: rsiS(c), e9: emaS(c, 9), e21: emaS(c, 21), e50: emaS(c, 50), adx: adxS(cs), bb: bbS(c), bw: bwS(c)
   };
 }
 
@@ -301,7 +323,60 @@ function eMeanRev(x, i) {
   return NONE;
 }
 
-const EXPERT_FNS = [eSweep, eStructure, eFVG, eOB, eDiv, eCandle, eTrend, eMeanRev];
+// Fibonacci retracement: after a strong swing, price often pulls back into the 61.8-78.6% zone and resumes.
+function eFib(x, i) {
+  const a = x.lastPL[i], b = x.lastPH[i], A = x.atr[i];
+  if (a < 0 || b < 0 || !A) return NONE;
+  if (a < b && i - b <= 40) { // up-move from swing low a to swing high b, now pulling back
+    const leg = x.h[b] - x.l[a];
+    if (leg < 2 * A) return NONE;
+    const z1 = x.h[b] - 0.618 * leg, z2 = x.h[b] - 0.786 * leg;
+    if (x.l[i] <= z1 && x.c[i] >= z2 && x.l[i] > x.l[a] && x.c[i] > x.o[i])
+      return { v: 1, why: `Fibonacci retracement: price pulled back into the 61.8-78.6% zone (${fmt(z2)}-${fmt(z1)}) of the last up-move and turned up` };
+  } else if (b < a && i - a <= 40) { // down-move from swing high b to swing low a, now pulling back up
+    const leg = x.h[b] - x.l[a];
+    if (leg < 2 * A) return NONE;
+    const z1 = x.l[a] + 0.618 * leg, z2 = x.l[a] + 0.786 * leg;
+    if (x.h[i] >= z1 && x.c[i] <= z2 && x.h[i] < x.h[b] && x.c[i] < x.o[i])
+      return { v: -1, why: `Fibonacci retracement: price pulled back into the 61.8-78.6% zone (${fmt(z1)}-${fmt(z2)}) of the last down-move and turned down` };
+  }
+  return NONE;
+}
+
+// Session range sweep: during London/New York hours, a run beyond the Asian-session high or low that fails.
+function eSession(x, i) {
+  const H = x.asH[i], L = x.asL[i];
+  if (H == null) return NONE;
+  const rng = x.h[i] - x.l[i];
+  if (!(rng > 0)) return NONE;
+  const top = Math.max(x.o[i], x.c[i]), bot = Math.min(x.o[i], x.c[i]);
+  if (x.h[i] > H && x.c[i] < H && (x.h[i] - top) / rng >= 0.3)
+    return { v: -1, why: `Session sweep: price ran above the Asian-session high (${fmt(H)}) and closed back below it` };
+  if (x.l[i] < L && x.c[i] > L && (bot - x.l[i]) / rng >= 0.3)
+    return { v: 1, why: `Session sweep: price ran below the Asian-session low (${fmt(L)}) and closed back above it` };
+  return NONE;
+}
+
+// Volatility squeeze: a very tight range (lowest 20% of the last 100 candles) followed by a strong breakout candle.
+function eSqueeze(x, i) {
+  const A = x.atr[i];
+  if (i < 125 || !A || x.bw[i - 1] == null) return NONE;
+  const w = [];
+  for (let q = i - 100; q < i; q++) if (x.bw[q] != null) w.push(x.bw[q]);
+  if (w.length < 80) return NONE;
+  const cur = x.bw[i - 1];
+  let below = 0;
+  for (const v of w) if (v < cur) below++;
+  if (below / w.length > 0.2) return NONE;
+  let hi = -Infinity, lo = Infinity;
+  for (let q = i - 5; q < i; q++) { if (x.h[q] > hi) hi = x.h[q]; if (x.l[q] < lo) lo = x.l[q]; }
+  const body = Math.abs(x.c[i] - x.o[i]);
+  if (x.c[i] > hi && body >= 0.8 * A) return { v: 1, why: "Volatility squeeze breakout: a tight range broke upward on a strong candle" };
+  if (x.c[i] < lo && body >= 0.8 * A) return { v: -1, why: "Volatility squeeze breakout: a tight range broke downward on a strong candle" };
+  return NONE;
+}
+
+const EXPERT_FNS = [eSweep, eStructure, eFVG, eOB, eDiv, eCandle, eTrend, eMeanRev, eFib, eSession, eSqueeze];
 
 // ---------- top-down bias and session bias ----------
 function makeHtf(htf, ms) {
@@ -373,17 +448,27 @@ function buildItems(closed, htf, interval) {
     const hb = htfBiasAt(H, closed[i].t + ivMs);
     items.push({
       x: rows[i].concat(votes, [hb]), // BASE_N base features, 8 strategy votes, 1 higher-timeframe bias
-      hr: hourOf(closed[i].t + ivMs), y: closed[i + 1].c > closed[i].c ? 1 : 0, i
+      hr: hourOf(closed[i].t + ivMs), y: closed[i + 1].c > closed[i].c ? 1 : 0, i,
+      r: (closed[i + 1].c - closed[i].c) / ctx.atr[i]
     });
   }
   return items;
 }
 // For TRAINING rows the hour bias leaves out the row's own result (leave-one-out), so the model can't
 // learn from its own answer. Unseen/live rows use the full table.
-const withHour = (items, table, loo = false) => items.map(it => {
+// A technique that has fired fewer than 30 times on this market is too rare to learn from reliably (its
+// weight would be driven by a handful of cases), so it is switched off until it has enough history.
+const MIN_FIRINGS = 30;
+function rareMask(items) {
+  return EXPERTS.map((_, e) => items.reduce((a, it) => a + (it.x[BASE_N + e] !== 0 ? 1 : 0), 0) >= MIN_FIRINGS);
+}
+const withHour = (items, table, loo = false, mask = null) => items.map(it => {
   const t = table[it.hr];
   const b = loo ? ((t.up - it.y) + 25) / ((t.n - 1) + 50) - 0.5 : hourBias(table, it.hr);
-  return it.x.concat(b);
+  const x = it.x.slice();
+  if (mask) for (let e = 0; e < mask.length; e++) if (!mask[e]) x[BASE_N + e] = 0;
+  x.push(b);
+  return x;
 });
 
 function expertStats(items, from, to) {
@@ -401,6 +486,37 @@ function expertStats(items, from, to) {
 }
 
 const pct = (k, n) => (n ? +((k / n) * 100).toFixed(1) : null);
+
+// ---------- target price: "will price be ABOVE or BELOW X when the time is up?" ----------
+// Real next-candle moves (in ATR units) are the distribution. The model's up/down probability shifts it,
+// then we read off how likely the move is to clear the distance to the target.
+function centeredSorted(vals) {
+  const s = vals.slice().sort((a, b) => a - b);
+  const med = s[Math.floor(s.length / 2)];
+  return s.map(v => v - med);
+}
+function quantile(sorted, q) {
+  const pos = Math.min(1, Math.max(0, q)) * (sorted.length - 1), lo = Math.floor(pos), hi = Math.ceil(pos);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+function cdf(sorted, x) { // share of real moves at or below x
+  let lo = 0, hi = sorted.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (sorted[mid] <= x) lo = mid + 1; else hi = mid; }
+  return lo / sorted.length;
+}
+// p = model probability that price ends above the current price; k = (target - price) / ATR.
+function targetProb(p, k, resid) {
+  const pc = Math.min(0.99, Math.max(0.01, p));
+  const q = quantile(resid, 1 - pc);          // shift so that P(move > 0) equals p
+  return Math.min(0.99, Math.max(0.01, 1 - cdf(resid, k + q))); // P(move > k), never claimed as a certainty
+}
+function targetGrade(ev, conf, k) {
+  if (Math.abs(k) >= 1.5) return "DISTANCE-DRIVEN (target is far from the price, so the side is mostly obvious)";
+  if (!ev || !ev.ok || !ev.targetTest) return "LEAN ONLY (no demonstrated edge)";
+  const near = ev.targetTest.reduce((a, b) => (Math.abs(b.k - k) < Math.abs(a.k - k) ? b : a));
+  if (near.beatsBaseline && conf >= 0.55) return "EDGE DEMONSTRATED (at this distance from the price)";
+  return conf >= 0.55 ? "LEAN ONLY (no demonstrated edge at this distance)" : "LEAN ONLY (low confidence, near a coin flip)";
+}
 
 function scoreP(P, Y, majority) {
   const n = Y.length;
@@ -434,12 +550,28 @@ function evaluateItems(items) {
   const split = Math.floor(m * 0.7);
   const train = items.slice(0, split), test = items.slice(split + 1);
   const table = hourTable(train);
+  const mask = rareMask(train);
   const ytr = train.map(it => it.y), yte = test.map(it => it.y);
-  const model = fitWeighted(withHour(train, table, true), ytr);
-  const Xte = withHour(test, table);
+  const model = fitWeighted(withHour(train, table, true, mask), ytr);
+  const Xte = withHour(test, table, false, mask);
   const P = Xte.map(x => base.probUp(model, x));
   const majority = ytr.reduce((a, b) => a + b, 0) / split >= 0.5 ? 1 : 0;
   const ens = scoreP(P, yte, majority);
+
+  // Target-price test on unseen candles: for several distances from the price, is the model's ABOVE/BELOW
+  // call better than just always picking the side that is more likely from distance alone?
+  const residTr = centeredSorted(train.map(it => it.r));
+  const targetTest = [-1, -0.5, -0.25, 0, 0.25, 0.5, 1].map(k => {
+    let n = 0, hit = 0, bHit = 0;
+    for (let q = 0; q < test.length; q++) {
+      const above = test[q].r > k ? 1 : 0;
+      const call = targetProb(P[q], k, residTr) >= 0.5 ? 1 : 0;
+      const baseCall = (1 - cdf(residTr, k)) >= 0.5 ? 1 : 0;
+      n++; if (call === above) hit++; if (baseCall === above) bHit++;
+    }
+    const [lo, hi] = base.wilson(hit, n);
+    return { k, n, modelAccuracyPct: pct(hit, n), ci95: [lo, hi], baselineAccuracyPct: pct(bHit, n), beatsBaseline: lo > pct(bHit, n) };
+  });
 
   // Baseline: predict.js's plain 13-feature model on the same split, to see whether strategies add anything.
   const bModel = base.fitLogit(train.map(it => it.x.slice(0, BASE_N)), ytr);
@@ -449,7 +581,7 @@ function evaluateItems(items) {
   const se = Math.sqrt(0.5 / test.length) * 100;
 
   return {
-    ok: true, trainSamples: split, ...ens,
+    ok: true, trainSamples: split, ...ens, targetTest,
     baselineModel: { unseenAccuracyPct: bAcc, ci95: [bLo, bHi] },
     strategiesVsBaselinePoints: diff,
     strategiesClearlyHelp: diff > 1.96 * se,
@@ -467,9 +599,11 @@ function trainFor(closed, htf, interval) {
   if (items.length < 400) return { error: "Not enough history for this pair and timeframe." };
   const evalResult = evaluateItems(items);
   const table = hourTable(items);
-  const model = fitWeighted(withHour(items, table, true), items.map(it => it.y));
+  const mask = rareMask(items);
+  const model = fitWeighted(withHour(items, table, true, mask), items.map(it => it.y));
   return {
-    model, table, evalResult, samples: items.length, htfUsed: Boolean(makeHtf(htf, 1)),
+    model, table, mask, evalResult, samples: items.length, htfUsed: Boolean(makeHtf(htf, 1)),
+    resid: centeredSorted(items.slice(-3000).map(it => it.r)),
     window: { from: new Date(closed[items[0].i].t).toISOString(), to: new Date(closed[items[items.length - 1].i + 1].t).toISOString() }
   };
 }
@@ -532,9 +666,10 @@ function tally(list) {
   };
 }
 function scoreboard() {
-  const out = { overall: tally(log), byTimeframe: {}, confidentCalls: tally(log.filter(p => p.confidence >= 0.55)) };
+  const std = log.filter(p => p.target == null); // target-price calls are scored separately
+  const out = { overall: tally(std), byTimeframe: {}, confidentCalls: tally(std.filter(p => p.confidence >= 0.55)), targetCalls: tally(log.filter(p => p.target != null)) };
   for (const iv of Object.keys(IV_MS)) {
-    const l = log.filter(p => p.interval === iv);
+    const l = std.filter(p => p.interval === iv);
     if (l.length) out.byTimeframe[iv] = tally(l);
   }
   return out;
@@ -543,7 +678,7 @@ function scoreboard() {
 function liveStrategyStats(list) {
   const stats = {};
   for (const p of list) {
-    if (p.outcome !== "WIN" && p.outcome !== "LOSS" || !p.strategies) continue;
+    if (p.outcome !== "WIN" && p.outcome !== "LOSS" || !p.strategies || p.target != null) continue;
     const wentUp = (p.outcome === "WIN") === (p.direction === "UP");
     for (const s of p.strategies) {
       if (!s.vote) continue;
@@ -557,7 +692,7 @@ function liveStrategyStats(list) {
 
 // Learning from losses: if live results trail the model's own confidence, shrink the confidence to match.
 function liveShrink(symbol, interval) {
-  const done = log.filter(p => p.symbol === symbol && p.interval === interval && (p.outcome === "WIN" || p.outcome === "LOSS"));
+  const done = log.filter(p => p.symbol === symbol && p.interval === interval && p.target == null && (p.outcome === "WIN" || p.outcome === "LOSS"));
   if (done.length < 20) return { s: 1, n: done.length };
   const wins = done.filter(p => p.outcome === "WIN").length;
   const cbar = done.reduce((a, p) => a + p.confidence, 0) / done.length;
@@ -619,8 +754,8 @@ function liveSnapshot(closed, htf, interval, cached) {
   const hb = htfBiasAt(makeHtf(htf, HTF_MS[HTF[interval]]), closed[L].t + ivMs);
   const hr = hourOf(closed[L].t + ivMs);
   const hbias = hourBias(cached.table, hr);
-  const x = row.concat(found.map(f => f.v), [hb, hbias]);
-  return { x, found, hb, hbias };
+  const x = row.concat(found.map((f, e) => (cached.mask[e] ? f.v : 0)), [hb, hbias]);
+  return { x, found, hb, hbias, atr: ctx.atr[L] };
 }
 
 async function predictLive(deps, symbol, interval) {
@@ -648,14 +783,15 @@ async function predictLive(deps, symbol, interval) {
 
   const strategies = EXPERTS.map((name, e) => ({
     name, signal: snap.found[e].v > 0 ? "UP" : snap.found[e].v < 0 ? "DOWN" : "none",
-    why: snap.found[e].why || null, weight: +cached.model.w[BASE_N + e].toFixed(3)
+    why: snap.found[e].why || null, weight: +cached.model.w[BASE_N + e].toFixed(3),
+    learned: cached.mask[e] // false = too rare on this market so far to learn from yet
   })).concat([{
     name: "Higher-timeframe bias", signal: snap.hb > 0 ? "UP" : snap.hb < 0 ? "DOWN" : "none",
-    why: htfName ? `${htfName} trend` : "not available", weight: +cached.model.w[BASE_N + 8].toFixed(3)
+    why: htfName ? `${htfName} trend` : "not available", weight: +cached.model.w[BASE_N + EXPERTS.length].toFixed(3)
   }]);
 
   return {
-    stale: false, up, p, p0, confidence: Math.max(p, 1 - p), price: mk.last.c, last: mk.last,
+    stale: false, up, p, p0, confidence: Math.max(p, 1 - p), price: mk.last.c, last: mk.last, atr: snap.atr, resid: cached.resid,
     reasons: lines.concat(drivers), strategies, shrink, evalResult: cached.evalResult, trainSamples: cached.samples,
     trainedAt: new Date(cached.at).toISOString(), htfInterval: htfName || null, htfBias: snap.hb
   };
@@ -671,12 +807,21 @@ function registerLearner(app, deps) {
     return sym.symbol;
   };
 
-  // Example: /api/predict?symbol=EUR/USD&interval=5min
+  // Examples: /api/predict?symbol=EUR/USD&interval=5min
+  //           /api/predict?symbol=EUR/USD&interval=5min&target=1.0765   (ABOVE or BELOW that price?)
   app.get("/api/predict", async (req, res) => {
     try {
       const symbol = guard(req, res); if (!symbol) return;
       const interval = deps.normalizeInterval(req.query.interval || req.query.timeframe);
       if (!interval) return res.status(422).json({ error: "That timeframe is not supported yet. Use 1, 5, 15, 30, 45 minutes, 1 hour or 4 hours." });
+
+      const rawT = req.query.target ?? req.query.price ?? req.query.strike;
+      let target = null;
+      if (rawT !== undefined && String(rawT).trim() !== "") {
+        const txt = String(rawT).trim();
+        target = Number(txt.includes(",") && !txt.includes(".") ? txt.replace(",", ".") : txt.replace(/,/g, "")); // "1,0770" or "1,234.5"
+        if (!Number.isFinite(target) || target <= 0) return res.status(422).json({ error: "Enter the target price as a number, for example 1.0765." });
+      }
 
       await resolveDue(deps); // learn from every prediction whose time is up before making the next one
       const r = await predictLive(deps, symbol, interval);
@@ -686,36 +831,11 @@ function registerLearner(app, deps) {
 
       const now = Date.now();
       const resolvesAt = now + IV_MS[interval];
-      const direction = r.up ? "UP" : "DOWN";
       const ev = r.evalResult;
-      // The edge was measured on unseen data, and low-confidence calls (under 55%) did not show one,
-      // so a near-coin-flip call is never labeled as an edge even when the market overall tested well.
-      const edgeSeen = ev && ev.ok && (ev.edgeDemonstrated || ev.confidentCalls.edgeDemonstrated);
-      const grade = !edgeSeen ? "LEAN ONLY (no demonstrated edge)"
-        : r.confidence >= 0.55 ? "EDGE DEMONSTRATED (confident call)"
-        : "LEAN ONLY (low confidence, near a coin flip)";
-
-      const recent = log.find(p => p.symbol === symbol && p.interval === interval && now - p.askedAt < 60e3);
-      if (!recent) {
-        log.push({
-          id: now, symbol, interval, direction, pUp: +r.p.toFixed(4), confidence: +r.confidence.toFixed(4), grade,
-          price: r.price, askedAt: now, resolvesAt,
-          strategies: r.strategies.map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 }))
-        });
-        saveLog();
-      }
-
-      res.json({
-        symbol, interval, direction,
-        call: `Price will be ${r.up ? "ABOVE" : "BELOW"} ${r.price} at ${new Date(resolvesAt).toISOString()}`,
-        probabilityUpPct: +(r.p * 100).toFixed(1),
-        confidencePct: +(r.confidence * 100).toFixed(1),
-        grade,
-        currentPrice: r.price,
-        askedAt: new Date(now).toISOString(),
-        resolvesAt: new Date(resolvesAt).toISOString(),
+      const common = {
+        symbol, interval, currentPrice: r.price,
+        askedAt: new Date(now).toISOString(), resolvesAt: new Date(resolvesAt).toISOString(),
         dataTimestamp: new Date(r.last.t).toISOString(),
-        reasons: r.reasons,
         strategies: r.strategies,
         higherTimeframe: { interval: r.htfInterval, bias: r.htfBias > 0 ? "bullish" : r.htfBias < 0 ? "bearish" : "neutral" },
         learning: {
@@ -724,13 +844,81 @@ function registerLearner(app, deps) {
           confidenceAdjustedByLiveResults: r.shrink.s < 1,
           liveAdjustmentFactor: +r.shrink.s.toFixed(2)
         },
-        verdict: verdictText(ev),
-        modelTest: ev,
-        logged: !recent,
+        verdict: verdictText(ev), modelTest: ev
+      };
+      const stratSnap = r.strategies.map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 }));
+
+      if (target !== null) {
+        // ---- target-price mode: will price be ABOVE or BELOW `target` when the time is up? ----
+        const d = target - r.price;
+        if (Math.abs(d) / r.price > 0.2) {
+          return res.status(422).json({ error: `That price is far from the current price (${fmt(r.price)}). Please check it for a typo.` });
+        }
+        const k = d / r.atr;
+        const pAbove = targetProb(r.p, k, r.resid);
+        const above = pAbove >= 0.5;
+        const direction = above ? "ABOVE" : "BELOW";
+        const confidence = Math.max(pAbove, 1 - pAbove);
+        const grade = targetGrade(ev, confidence, k);
+        const reasons = [
+          `Target ${fmt(target)} is ${fmt(Math.abs(d))} (${Math.abs(k).toFixed(1)} ATR) ${d > 0 ? "above" : "below"} the current price ${fmt(r.price)}`,
+          `Overall lean: price ${r.up ? "UP" : "DOWN"} at ${(r.confidence * 100).toFixed(1)}% from the strategy and indicator model`
+        ].concat(r.reasons);
+
+        const recent = log.find(p => p.symbol === symbol && p.interval === interval && p.target === target && now - p.askedAt < 60e3);
+        if (!recent) {
+          // Stored against the target price, so it is checked at expiry: WIN if the call about the target was right.
+          log.push({ id: now, symbol, interval, direction: above ? "UP" : "DOWN", target, pUp: +pAbove.toFixed(4), confidence: +confidence.toFixed(4), grade, price: target, askedAt: now, resolvesAt, strategies: stratSnap });
+          saveLog();
+        }
+        return res.json({
+          ...common, mode: "target", direction,
+          call: `Price will be ${direction} ${target} at ${new Date(resolvesAt).toISOString()}`,
+          targetPrice: target, distance: +d.toFixed(6), distanceInAtr: +k.toFixed(2),
+          probabilityAbovePct: +(pAbove * 100).toFixed(1), probabilityBelowPct: +((1 - pAbove) * 100).toFixed(1),
+          confidencePct: +(confidence * 100).toFixed(1),
+          grade, reasons, logged: !recent,
+          note: "Probability uses the model's up/down lean plus the real distribution of this market's next-candle moves. If your broker's price differs from the data provider's, enter the target from your broker. Target-price calls are scored separately (targetCalls on /api/predictions)."
+        });
+      }
+
+      // ---- standard mode: will price be ABOVE or BELOW the current price? ----
+      const direction = r.up ? "UP" : "DOWN";
+      // The edge was measured on unseen data, and low-confidence calls (under 55%) did not show one,
+      // so a near-coin-flip call is never labeled as an edge even when the market overall tested well.
+      const edgeSeen = ev && ev.ok && (ev.edgeDemonstrated || ev.confidentCalls.edgeDemonstrated);
+      const grade = !edgeSeen ? "LEAN ONLY (no demonstrated edge)"
+        : r.confidence >= 0.55 ? "EDGE DEMONSTRATED (confident call)"
+        : "LEAN ONLY (low confidence, near a coin flip)";
+
+      const recent = log.find(p => p.symbol === symbol && p.interval === interval && p.target == null && now - p.askedAt < 60e3);
+      if (!recent) {
+        log.push({ id: now, symbol, interval, direction, pUp: +r.p.toFixed(4), confidence: +r.confidence.toFixed(4), grade, price: r.price, askedAt: now, resolvesAt, strategies: stratSnap });
+        saveLog();
+      }
+
+      res.json({
+        ...common, direction,
+        call: `Price will be ${r.up ? "ABOVE" : "BELOW"} ${r.price} at ${new Date(resolvesAt).toISOString()}`,
+        probabilityUpPct: +(r.p * 100).toFixed(1),
+        confidencePct: +(r.confidence * 100).toFixed(1),
+        grade, reasons: r.reasons, logged: !recent,
         note: "Built from this pair's real candles: strategy detectors + indicators, learned weights, tested on unseen data above. The live scoreboard (/api/predictions) is the final judge."
       });
     } catch (err) {
       res.status(502).json({ error: err.message || "Prediction error." });
+    }
+  });
+
+  // Latest price from the data provider (no prediction, nothing logged). Example: /api/price?symbol=EUR/USD
+  app.get("/api/price", async (req, res) => {
+    try {
+      const symbol = guard(req, res); if (!symbol) return;
+      const c = await deps.getCandles(symbol, "1min", 30, 15e3);
+      const last = c[c.length - 1];
+      res.json({ symbol, price: last.c, asOf: new Date(last.t).toISOString(), note: "Latest 1-minute candle from the data provider. It can lag your broker by a minute or two." });
+    } catch (err) {
+      res.status(502).json({ error: err.message || "Price error." });
     }
   });
 
@@ -771,7 +959,7 @@ function registerLearner(app, deps) {
       const mk = await loadMarket(deps, symbol, interval);
       const cached = modelFor(symbol, interval, mk);
       const ev = cached.evalResult;
-      const mine = log.filter(p => p.symbol === symbol && p.interval === interval);
+      const mine = log.filter(p => p.symbol === symbol && p.interval === interval && p.target == null);
       const live = liveShrink(symbol, interval);
       const weights = FEATURE_NAMES.map((name, j) => ({ name, weight: +cached.model.w[j].toFixed(3) }))
         .sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight));
