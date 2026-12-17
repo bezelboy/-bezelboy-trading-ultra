@@ -10,9 +10,7 @@
 //  2. Feeds those readings, together with predict.js's 13 indicator features, into a regularized
 //     model that LEARNS from real history how much each reading actually matters for this pair and
 //     timeframe. Recent candles count more, so it adapts as the market changes.
-//  3. v2: trains on rolling windows of finer candles so the training question matches the live question, and only lets a
-//     technique vote in a market state (ranging/mixed/trending) where it has beaten 50% on this pair's history.
-//  3b. Tests itself honestly: trained on the first 70% of history, scored once on the unseen last 30%,
+//  3. Tests itself honestly: trained on the first 70% of history, scored once on the unseen last 30%,
 //     and compared with predict.js's plain model so you can see if the strategies really add edge.
 //  4. Logs every prediction, checks it against the real price when the time is up, and learns from the
 //     misses: if live results are worse than the model's confidence, it automatically shrinks its
@@ -27,27 +25,18 @@
 const fs = require("fs");
 const path = require("path");
 const base = require("./predict");
-const engine = require("./engine");
 
 const IV_MS = { "1min": 60e3, "5min": 300e3, "15min": 900e3, "30min": 1800e3, "45min": 2700e3, "1h": 3600e3, "4h": 14400e3 };
 // Top-down: the higher timeframe that sets the bias for each trading timeframe.
 const HTF = { "1min": "15min", "5min": "1h", "15min": "1h", "30min": "4h", "45min": "4h", "1h": "4h" };
 const HTF_MS = { "15min": 900e3, "1h": 3600e3, "4h": 14400e3 };
-// Each prediction horizon is trained on FINER candles, rolled over every start offset, so the model is
-// taught exactly what it is asked live: "price in T minutes vs price right now" (not "next candle vs last close").
-const BASE_TF = { "1min": { b: "1min", m: 1 }, "5min": { b: "1min", m: 5 }, "15min": { b: "5min", m: 3 }, "30min": { b: "5min", m: 6 }, "45min": { b: "15min", m: 3 }, "1h": { b: "15min", m: 4 }, "4h": { b: "1h", m: 4 } };
-const REGIMES = ["ranging", "mixed", "trending"];
-const regimeOf = a => (a == null ? 1 : a >= 25 ? 2 : a <= 20 ? 0 : 1);
 
-const LOG_FILE = path.join(process.env.DATA_DIR || __dirname, "learner-predictions.json"); // DATA_DIR = persistent disk, if you set one
+const LOG_FILE = path.join(__dirname, "learner-predictions.json");
 const BASE_N = 13; // predict.js feature count
 const EXPERTS = [
   "Liquidity sweep", "Structure break (BOS/CHoCH)", "Fair value gap retest", "Order block retest",
   "RSI divergence", "Candle pattern", "Trend continuation", "Mean-reversion extreme",
-  "Fibonacci retracement", "Session range sweep", "Volatility squeeze breakout",
-  "Ichimoku", "Donchian breakout", "Kalman trend filter", "Daily pivot reaction",
-  "Wyckoff spring/upthrust", "VWAP stretch (needs volume)", "Volume spike (needs volume)",
-  "Signal engine setup (engine.js)"
+  "Fibonacci retracement", "Session range sweep", "Volatility squeeze breakout"
 ];
 const STAT_NAMES = EXPERTS.concat(["Higher-timeframe bias"]);
 const FEATURE_NAMES = base.FEATURE_NAMES.concat(EXPERTS, ["Higher-timeframe bias", "Hour-of-day bias"]);
@@ -150,30 +139,10 @@ function bbS(c, p = 20) {
 }
 
 // ---------- shared context (indicators + swing pivots), forward-looking-free ----------
-function midS(h, l, p) { // Donchian midpoint (used by Ichimoku)
-  const out = new Array(h.length).fill(null);
-  for (let i = p - 1; i < h.length; i++) {
-    let hh = -Infinity, ll = Infinity;
-    for (let j = i - p + 1; j <= i; j++) { if (h[j] > hh) hh = h[j]; if (l[j] < ll) ll = l[j]; }
-    out[i] = (hh + ll) / 2;
-  }
-  return out;
-}
-function kalmanS(c) { // constant-velocity (alpha-beta) filter: a Kalman-style estimate of the trend slope per candle
-  const out = new Array(c.length).fill(null);
-  if (!c.length) return out;
-  let level = c[0], vel = 0;
-  for (let i = 1; i < c.length; i++) {
-    const pred = level + vel, res = c[i] - pred;
-    level = pred + 0.3 * res; vel = vel + 0.05 * res;
-    out[i] = vel;
-  }
-  return out;
-}
 function makeCtx(cs) {
   const n = cs.length, k = 3;
-  const o = [], h = [], l = [], c = [], v = [];
-  for (const x of cs) { o.push(x.o); h.push(x.h); l.push(x.l); c.push(x.c); v.push(x.v || 0); }
+  const o = [], h = [], l = [], c = [];
+  for (const x of cs) { o.push(x.o); h.push(x.h); l.push(x.l); c.push(x.c); }
   const lastPH = new Array(n).fill(-1), prevPH = new Array(n).fill(-1);
   const lastPL = new Array(n).fill(-1), prevPL = new Array(n).fill(-1);
   let lph = -1, pph = -1, lpl = -1, ppl = -1;
@@ -199,20 +168,8 @@ function makeCtx(cs) {
     if (tod < 7 * 36e5) { if (h[i] > ah) ah = h[i]; if (l[i] < al) al = l[i]; cnt++; }
     else if (cnt >= 2 && tod < 17 * 36e5) { asH[i] = ah; asL[i] = al; }
   }
-  // Previous UTC day's high/low/close (classic pivot inputs) and anchored VWAP, both free of look-ahead.
-  const pH = new Array(n).fill(null), pL = new Array(n).fill(null), pC = new Array(n).fill(null), vw = new Array(n).fill(null);
-  let dDay = -1, dh = -Infinity, dl = Infinity, dc = null, qH = null, qL = null, qC = null, cpv = 0, cv = 0;
-  for (let i = 0; i < n; i++) {
-    const day = Math.floor(cs[i].t / 864e5);
-    if (day !== dDay) { if (dDay !== -1 && dc != null) { qH = dh; qL = dl; qC = dc; } dDay = day; dh = -Infinity; dl = Infinity; cpv = 0; cv = 0; }
-    if (h[i] > dh) dh = h[i]; if (l[i] < dl) dl = l[i]; dc = c[i];
-    pH[i] = qH; pL[i] = qL; pC[i] = qC;
-    if (v[i] > 0) { cpv += v[i] * (h[i] + l[i] + c[i]) / 3; cv += v[i]; }
-    vw[i] = cv > 0 ? cpv / cv : null;
-  }
   return {
-    cs, n, o, h, l, c, v, lastPH, prevPH, lastPL, prevPL, asH, asL, pH, pL, pC, vw,
-    tk: midS(h, l, 9), kj: midS(h, l, 26), sb: midS(h, l, 52), kal: kalmanS(c),
+    n, o, h, l, c, lastPH, prevPH, lastPL, prevPL, asH, asL,
     atr: atrS(cs), rsi: rsiS(c), e9: emaS(c, 9), e21: emaS(c, 21), e50: emaS(c, 50), adx: adxS(cs), bb: bbS(c), bw: bwS(c)
   };
 }
@@ -419,96 +376,7 @@ function eSqueeze(x, i) {
   return NONE;
 }
 
-// Ichimoku: price outside the cloud, Tenkan/Kijun cross in the same direction within the last 5 candles.
-function eIchimoku(x, i) {
-  if (i < 82) return NONE;
-  const A = (x.tk[i - 26] + x.kj[i - 26]) / 2, B = x.sb[i - 26];
-  if (x.tk[i] == null || x.kj[i] == null || x.tk[i - 26] == null || x.kj[i - 26] == null || B == null) return NONE;
-  const top = Math.max(A, B), bot = Math.min(A, B);
-  let up = false, dn = false;
-  for (let q = 0; q < 5; q++) {
-    if (x.tk[i - q] > x.kj[i - q] && x.tk[i - q - 1] <= x.kj[i - q - 1]) up = true;
-    if (x.tk[i - q] < x.kj[i - q] && x.tk[i - q - 1] >= x.kj[i - q - 1]) dn = true;
-  }
-  if (up && x.c[i] > top && x.tk[i] > x.kj[i]) return { v: 1, why: "Ichimoku: Tenkan crossed above Kijun and price is above the cloud" };
-  if (dn && x.c[i] < bot && x.tk[i] < x.kj[i]) return { v: -1, why: "Ichimoku: Tenkan crossed below Kijun and price is below the cloud" };
-  return NONE;
-}
-
-// Donchian (turtle) breakout: close beyond the previous 20-candle high/low.
-function eDonchian(x, i) {
-  if (i < 22) return NONE;
-  let hi = -Infinity, lo = Infinity;
-  for (let q = i - 20; q < i; q++) { if (x.h[q] > hi) hi = x.h[q]; if (x.l[q] < lo) lo = x.l[q]; }
-  if (x.c[i] > hi) return { v: 1, why: `Donchian breakout: closed above the 20-candle high (${fmt(hi)})` };
-  if (x.c[i] < lo) return { v: -1, why: `Donchian breakout: closed below the 20-candle low (${fmt(lo)})` };
-  return NONE;
-}
-
-// Kalman-style trend filter: the filtered slope per candle, relative to ATR.
-function eKalman(x, i) {
-  const A = x.atr[i];
-  if (i < 40 || !A || x.kal[i] == null) return NONE;
-  const s = x.kal[i] / A;
-  if (s > 0.15) return { v: 1, why: `Kalman trend filter: smoothed slope is up (${s.toFixed(2)} ATR per candle)` };
-  if (s < -0.15) return { v: -1, why: `Kalman trend filter: smoothed slope is down (${s.toFixed(2)} ATR per candle)` };
-  return NONE;
-}
-
-// Classic daily pivots (from the previous UTC day): a rejection at S1 or R1.
-function ePivot(x, i) {
-  const H = x.pH[i], L = x.pL[i], C = x.pC[i];
-  if (H == null || !(H > L)) return NONE;
-  const P = (H + L + C) / 3, R1 = 2 * P - L, S1 = 2 * P - H;
-  if (x.l[i] <= S1 && x.c[i] > S1 && x.c[i] > x.o[i]) return { v: 1, why: `Daily pivot: price dipped to support S1 (${fmt(S1)}) and closed back above with a bullish candle` };
-  if (x.h[i] >= R1 && x.c[i] < R1 && x.c[i] < x.o[i]) return { v: -1, why: `Daily pivot: price reached resistance R1 (${fmt(R1)}) and closed back below with a bearish candle` };
-  return NONE;
-}
-
-// Simplified Wyckoff spring / upthrust: in a tight 50-candle range, a poke beyond the edge that is reclaimed.
-function eWyckoff(x, i) {
-  const A = x.atr[i];
-  if (i < 55 || !A || x.adx[i] == null || x.adx[i] >= 25) return NONE;
-  let hi = -Infinity, lo = Infinity;
-  for (let q = i - 50; q < i; q++) { if (x.h[q] > hi) hi = x.h[q]; if (x.l[q] < lo) lo = x.l[q]; }
-  if ((hi - lo) / A > 8) return NONE;
-  if (x.l[i] < lo && x.c[i] > lo && x.c[i] > x.o[i]) return { v: 1, why: `Wyckoff spring: price dipped under the 50-candle range low (${fmt(lo)}) and was reclaimed` };
-  if (x.h[i] > hi && x.c[i] < hi && x.c[i] < x.o[i]) return { v: -1, why: `Wyckoff upthrust: price poked over the 50-candle range high (${fmt(hi)}) and was rejected` };
-  return NONE;
-}
-
-// VWAP stretch: only when the data has real volume (forex data has none, so this stays off there).
-function eVwap(x, i) {
-  const A = x.atr[i], V = x.vw[i];
-  if (!A || V == null || i < 30) return NONE;
-  const dev = (x.c[i] - V) / A;
-  if (dev <= -1.5 && x.c[i] > x.o[i]) return { v: 1, why: `VWAP stretch: price is ${Math.abs(dev).toFixed(1)} ATR below the day's VWAP and turning up` };
-  if (dev >= 1.5 && x.c[i] < x.o[i]) return { v: -1, why: `VWAP stretch: price is ${dev.toFixed(1)} ATR above the day's VWAP and turning down` };
-  return NONE;
-}
-
-// Volume spike: at least 2x the 20-candle average volume on a strong candle, in the candle's direction.
-function eVolume(x, i) {
-  const A = x.atr[i];
-  if (!A || i < 25 || !(x.v[i] > 0)) return NONE;
-  let s = 0, cnt = 0;
-  for (let q = i - 20; q < i; q++) if (x.v[q] > 0) { s += x.v[q]; cnt++; }
-  if (cnt < 15) return NONE;
-  const ratio = x.v[i] / (s / cnt), body = x.c[i] - x.o[i];
-  if (ratio >= 2 && Math.abs(body) >= 0.7 * A) return { v: body > 0 ? 1 : -1, why: `Volume spike (${ratio.toFixed(1)}x average) on a strong ${body > 0 ? "up" : "down"} candle` };
-  return NONE;
-}
-
-// The BUY/SELL setup engine from engine.js (regime-filtered trend / mean-reversion setups), used as one more technique.
-function eEngine(x, i) {
-  if (i < 60) return NONE;
-  const r = engine.analyzeCore(x.cs.slice(Math.max(0, i - 199), i + 1));
-  if (!r || !r.ok || (r.direction !== "BUY" && r.direction !== "SELL")) return NONE;
-  return { v: r.direction === "BUY" ? 1 : -1, why: `Signal engine: ${r.tier} ${r.mode} ${r.direction} setup (ADX ${r.adx.toFixed(0)})` };
-}
-
-const EXPERT_FNS = [eSweep, eStructure, eFVG, eOB, eDiv, eCandle, eTrend, eMeanRev, eFib, eSession, eSqueeze,
-  eIchimoku, eDonchian, eKalman, ePivot, eWyckoff, eVwap, eVolume, eEngine];
+const EXPERT_FNS = [eSweep, eStructure, eFVG, eOB, eDiv, eCandle, eTrend, eMeanRev, eFib, eSession, eSqueeze];
 
 // ---------- top-down bias and session bias ----------
 function makeHtf(htf, ms) {
@@ -567,106 +435,52 @@ function fitWeighted(X, y, { iters = 250, lr = 0.3, l2 = 0.05, halfLife = 2000 }
   return { mean, std, w, b };
 }
 
-// ---------- dataset: rolling horizon windows built from finer candles ----------
-// Example: for the 5min horizon we start from 1-minute candles and build 5-minute bars at every one of the 5 start
-// offsets. Each training row then asks exactly what the live call asks: "T minutes after this moment, is price higher?"
-function aggregateFwd(cs, m, bms, offset) {
-  const T = m * bms, shift = offset * bms, minCnt = Math.max(1, Math.ceil(m * 0.6)), bars = [];
-  const lastEnd = cs.length ? cs[cs.length - 1].t + bms : 0;
-  let i = 0;
-  while (i < cs.length) {
-    const key = Math.floor((cs[i].t - shift) / T), start = key * T + shift;
-    let j = i, h = -Infinity, l = Infinity, v = 0;
-    while (j < cs.length && cs[j].t < start + T) { const c = cs[j]; if (c.h > h) h = c.h; if (c.l < l) l = c.l; v += c.v || 0; j++; }
-    // a window with a few missing candles is fine; a mostly empty one (market closed / data hole) is skipped
-    if (j - i >= minCnt && start + T <= lastEnd) bars.push({ t: start, o: cs[i].o, h, l, c: cs[j - 1].c, v, e: start + T });
-    i = j;
-  }
-  return bars;
-}
-// Live: windows are laid out backwards from the newest candle, so the last bar ends exactly "now".
-function aggregateBack(cs, m, bms) {
-  const T = m * bms, minCnt = Math.max(1, Math.ceil(m * 0.6)), out = [];
-  let idx = cs.length - 1, E = idx >= 0 ? cs[idx].t + bms : 0;
-  while (idx >= 0) {
-    const start = E - T;
-    let j = idx, h = -Infinity, l = Infinity, v = 0;
-    while (j >= 0 && cs[j].t >= start) { const c = cs[j]; if (c.h > h) h = c.h; if (c.l < l) l = c.l; v += c.v || 0; j--; }
-    const cnt = idx - j;
-    if (cnt >= minCnt) { out.push({ t: start, o: cs[j + 1].o, h, l, c: cs[idx].c, v, e: E }); E = start; idx = j; }
-    else if (cnt > 0) { idx = j; if (idx >= 0) E = cs[idx].t + bms; }   // sparse window: treat as a gap and re-align
-    else E = cs[idx].t + bms;                                           // empty window (gap): re-align to the previous candle
-  }
-  return out.reverse();
-}
-
-function buildItems(closedBase, htf, interval) {
-  const { b, m } = BASE_TF[interval], bms = IV_MS[b], T = IV_MS[interval];
+// ---------- dataset from closed candles ----------
+function buildItems(closed, htf, interval) {
+  const ivMs = IV_MS[interval];
+  const ctx = makeCtx(closed);
   const H = makeHtf(htf, HTF_MS[HTF[interval]]);
+  const rows = base.buildFeatures(closed);
   const items = [];
-  for (let off = 0; off < m; off++) {
-    const bars = aggregateFwd(closedBase, m, bms, off);
-    if (bars.length < 80) continue;
-    const ctx = makeCtx(bars);
-    const rows = base.buildFeatures(bars);
-    for (let i = 60; i < bars.length - 1; i++) {
-      if (!rows[i] || bars[i + 1].c === bars[i].c || bars[i + 1].t - bars[i].t !== T) continue;
-      const votes = EXPERT_FNS.map(f => f(ctx, i).v);
-      items.push({
-        x: rows[i].concat(votes, [htfBiasAt(H, bars[i].e)]), // BASE_N indicator features, one vote per technique, 1 higher-timeframe bias
-        hr: hourOf(bars[i].e), ts: bars[i].e, g: regimeOf(ctx.adx[i]),
-        y: bars[i + 1].c > bars[i].c ? 1 : 0,
-        r: (bars[i + 1].c - bars[i].c) / ctx.atr[i]
-      });
-    }
+  for (let i = 60; i < closed.length - 1; i++) {
+    if (!rows[i] || closed[i + 1].c === closed[i].c) continue;
+    const votes = EXPERT_FNS.map(f => f(ctx, i).v);
+    const hb = htfBiasAt(H, closed[i].t + ivMs);
+    items.push({
+      x: rows[i].concat(votes, [hb]), // BASE_N base features, 8 strategy votes, 1 higher-timeframe bias
+      hr: hourOf(closed[i].t + ivMs), y: closed[i + 1].c > closed[i].c ? 1 : 0, i,
+      r: (closed[i + 1].c - closed[i].c) / ctx.atr[i]
+    });
   }
-  items.sort((a, b2) => a.ts - b2.ts);
   return items;
 }
-
-// TECHNIQUE SELECTION. A technique is only allowed to influence a call in a market state (ranging / mixed / trending by
-// ADX) where, on this pair's own history, it fired often enough AND its hit rate was above 50% with statistical room to
-// spare. Rows overlap in time (m start offsets), so counts are divided by m before measuring confidence.
+// For TRAINING rows the hour bias leaves out the row's own result (leave-one-out), so the model can't
+// learn from its own answer. Unseen/live rows use the full table.
+// A technique that has fired fewer than 30 times on this market is too rare to learn from reliably (its
+// weight would be driven by a handful of cases), so it is switched off until it has enough history.
 const MIN_FIRINGS = 30;
-function buildGate(items, mult) {
-  const open = [], stats = [];
-  for (let e = 0; e < EXPERTS.length; e++) {
-    open.push([false, false, false]); stats.push([null, null, null]);
-    for (let g = 0; g < 3; g++) {
-      let fired = 0, hits = 0;
-      for (const it of items) {
-        if (it.g !== g) continue;
-        const v = it.x[BASE_N + e];
-        if (!v) continue;
-        fired++;
-        if ((v > 0) === (it.y === 1)) hits++;
-      }
-      const lo = fired ? base.wilson(hits / mult, fired / mult, 1.28)[0] : null;
-      stats[e][g] = { fired, hitRatePct: pct(hits, fired), lowerBoundPct: lo };
-      open[e][g] = fired >= MIN_FIRINGS && fired / mult >= 15 && lo != null && lo > 50;
-    }
-  }
-  return { open, stats };
+function rareMask(items) {
+  return EXPERTS.map((_, e) => items.reduce((a, it) => a + (it.x[BASE_N + e] !== 0 ? 1 : 0), 0) >= MIN_FIRINGS);
 }
-const withHour = (items, table, loo = false, gate = null) => items.map(it => {
+const withHour = (items, table, loo = false, mask = null) => items.map(it => {
   const t = table[it.hr];
-  const b = loo ? ((t.up - it.y) + 25) / ((t.n - 1) + 50) - 0.5 : hourBias(table, it.hr); // training rows leave out their own result
+  const b = loo ? ((t.up - it.y) + 25) / ((t.n - 1) + 50) - 0.5 : hourBias(table, it.hr);
   const x = it.x.slice();
-  if (gate) for (let e = 0; e < EXPERTS.length; e++) if (!gate.open[e][it.g]) x[BASE_N + e] = 0;
+  if (mask) for (let e = 0; e < mask.length; e++) if (!mask[e]) x[BASE_N + e] = 0;
   x.push(b);
   return x;
 });
 
-function expertStats(list, mult) {
+function expertStats(items, from, to) {
   return STAT_NAMES.map((name, e) => {
     let fired = 0, hits = 0;
-    for (const it of list) {
-      const v = it.x[BASE_N + e];
+    for (let k = from; k < to; k++) {
+      const v = items[k].x[BASE_N + e];
       if (!v) continue;
       fired++;
-      if ((v > 0) === (it.y === 1)) hits++;
+      if ((v > 0) === (items[k].y === 1)) hits++;
     }
-    const [lo, hi] = fired ? base.wilson(hits / mult, fired / mult) : [null, null];
+    const [lo, hi] = base.wilson(hits, fired);
     return { name, fired, hitRatePct: fired ? +(hits / fired * 100).toFixed(1) : null, ci95: [lo, hi] };
   });
 }
@@ -704,7 +518,7 @@ function targetGrade(ev, conf, k) {
   return conf >= 0.55 ? "LEAN ONLY (no demonstrated edge at this distance)" : "LEAN ONLY (low confidence, near a coin flip)";
 }
 
-function scoreP(P, Y, majority, mult) {
+function scoreP(P, Y, majority) {
   const n = Y.length;
   let hits = 0, baseHits = 0;
   const bands = [
@@ -720,39 +534,32 @@ function scoreP(P, Y, majority, mult) {
     for (const b of bands) if (conf >= b.lo && conf < b.hi) { b.n++; b.hits += hit; }
     if (conf >= 0.55) { ge55.n++; ge55.hits += hit; }
   }
-  const ci = (k, nn) => (nn ? base.wilson(k / mult, nn / mult) : [null, null]);
-  const [lo, hi] = ci(hits, n), [lo55, hi55] = ci(ge55.hits, ge55.n);
+  const [lo, hi] = base.wilson(hits, n), [lo55, hi55] = base.wilson(ge55.hits, ge55.n);
   return {
-    unseenSamples: n, independentSamples: Math.round(n / mult), unseenAccuracyPct: pct(hits, n), ci95: [lo, hi], alwaysGuessMajorityPct: pct(baseHits, n),
-    edgeDemonstrated: n / mult >= 150 && lo > 50,
-    confidentCalls: { minConfidencePct: 55, n: ge55.n, accuracyPct: pct(ge55.hits, ge55.n), ci95: [lo55, hi55], edgeDemonstrated: ge55.n / mult >= 70 && lo55 > 50 },
-    byConfidence: bands.map(b => ({ band: b.band, n: b.n, accuracyPct: pct(b.hits, b.n), ci95: ci(b.hits, b.n) }))
+    unseenSamples: n, unseenAccuracyPct: pct(hits, n), ci95: [lo, hi], alwaysGuessMajorityPct: pct(baseHits, n),
+    edgeDemonstrated: n >= 300 && lo > 50,
+    confidentCalls: { minConfidencePct: 55, n: ge55.n, accuracyPct: pct(ge55.hits, ge55.n), ci95: [lo55, hi55], edgeDemonstrated: ge55.n >= 100 && lo55 > 50 },
+    byConfidence: bands.map(b => ({ band: b.band, n: b.n, accuracyPct: pct(b.hits, b.n), ci95: base.wilson(b.hits, b.n) }))
   };
 }
 
-// Train on the first 70% of time, score once on the unseen last 30% (rows whose outcome window touches the test period
-// are purged from training). Compared with predict.js's plain model and with the same model without technique selection.
-function evaluateItems(items, mult, T) {
+// Train on the first 70%, score once on the unseen last 30%; compare against predict.js's plain model.
+function evaluateItems(items) {
   const m = items.length;
-  if (m < 400) return { ok: false, error: "Not enough history to test the model (need ~400+ samples)." };
-  const splitTs = items[Math.floor(m * 0.7)].ts;
-  const train = items.filter(it => it.ts + T <= splitTs), test = items.filter(it => it.ts >= splitTs);
-  if (train.length < 300 || test.length < 100) return { ok: false, error: "Not enough history to test the model (need ~400+ samples)." };
+  if (m < 400) return { ok: false, error: "Not enough history to test the model (need ~400+ candles)." };
+  const split = Math.floor(m * 0.7);
+  const train = items.slice(0, split), test = items.slice(split + 1);
   const table = hourTable(train);
-  const gate = buildGate(train, mult);
+  const mask = rareMask(train);
   const ytr = train.map(it => it.y), yte = test.map(it => it.y);
-  const majority = ytr.reduce((a, b) => a + b, 0) / train.length >= 0.5 ? 1 : 0;
+  const model = fitWeighted(withHour(train, table, true, mask), ytr);
+  const Xte = withHour(test, table, false, mask);
+  const P = Xte.map(x => base.probUp(model, x));
+  const majority = ytr.reduce((a, b) => a + b, 0) / split >= 0.5 ? 1 : 0;
+  const ens = scoreP(P, yte, majority);
 
-  const model = fitWeighted(withHour(train, table, true, gate), ytr);
-  const P = withHour(test, table, false, gate).map(x => base.probUp(model, x));
-  const ens = scoreP(P, yte, majority, mult);
-
-  const modelAll = fitWeighted(withHour(train, table, true, null), ytr); // every technique always on
-  const PA = withHour(test, table, false, null).map(x => base.probUp(modelAll, x));
-  const all = scoreP(PA, yte, majority, mult);
-
-  // Target-price test on unseen rows: is the model's ABOVE/BELOW call better than always picking the side that is
-  // more likely from distance alone?
+  // Target-price test on unseen candles: for several distances from the price, is the model's ABOVE/BELOW
+  // call better than just always picking the side that is more likely from distance alone?
   const residTr = centeredSorted(train.map(it => it.r));
   const targetTest = [-1, -0.5, -0.25, 0, 0.25, 0.5, 1].map(k => {
     let n = 0, hit = 0, bHit = 0;
@@ -762,25 +569,24 @@ function evaluateItems(items, mult, T) {
       const baseCall = (1 - cdf(residTr, k)) >= 0.5 ? 1 : 0;
       n++; if (call === above) hit++; if (baseCall === above) bHit++;
     }
-    const [lo, hi] = base.wilson(hit / mult, n / mult);
+    const [lo, hi] = base.wilson(hit, n);
     return { k, n, modelAccuracyPct: pct(hit, n), ci95: [lo, hi], baselineAccuracyPct: pct(bHit, n), beatsBaseline: lo > pct(bHit, n) };
   });
 
+  // Baseline: predict.js's plain 13-feature model on the same split, to see whether strategies add anything.
   const bModel = base.fitLogit(train.map(it => it.x.slice(0, BASE_N)), ytr);
   const bHits = test.reduce((a, it, k) => a + ((base.probUp(bModel, it.x.slice(0, BASE_N)) >= 0.5 ? 1 : 0) === yte[k] ? 1 : 0), 0);
-  const bAcc = pct(bHits, test.length), [bLo, bHi] = base.wilson(bHits / mult, test.length / mult);
+  const bAcc = pct(bHits, test.length), [bLo, bHi] = base.wilson(bHits, test.length);
   const diff = +(ens.unseenAccuracyPct - bAcc).toFixed(1);
-  const se = Math.sqrt(0.5 / (test.length / mult)) * 100;
+  const se = Math.sqrt(0.5 / test.length) * 100;
 
   return {
-    ok: true, trainSamples: train.length, ...ens, targetTest,
+    ok: true, trainSamples: split, ...ens, targetTest,
     baselineModel: { unseenAccuracyPct: bAcc, ci95: [bLo, bHi] },
-    allTechniquesAlwaysOn: { unseenAccuracyPct: all.unseenAccuracyPct, ci95: all.ci95 },
     strategiesVsBaselinePoints: diff,
     strategiesClearlyHelp: diff > 1.96 * se,
-    strategyStatsLearningWindow: expertStats(train, mult),
-    strategyStatsUnseen: expertStats(test, mult),
-    sampling: `Rows overlap in time (${mult} start offsets), so confidence ranges use ${Math.round(test.length / mult)} independent samples, not ${test.length}.`
+    strategyStatsLearningWindow: expertStats(items, 0, split),
+    strategyStatsUnseen: expertStats(items, split + 1, m)
   };
 }
 
@@ -788,18 +594,17 @@ function evaluateItems(items, mult, T) {
 const modelCache = new Map();
 const ttlFor = interval => Math.max(120e3, Math.min(10 * 60e3, IV_MS[interval]));
 
-function trainFor(closedBase, htf, interval) {
-  const { m } = BASE_TF[interval], T = IV_MS[interval];
-  const items = buildItems(closedBase, htf, interval);
+function trainFor(closed, htf, interval) {
+  const items = buildItems(closed, htf, interval);
   if (items.length < 400) return { error: "Not enough history for this pair and timeframe." };
-  const evalResult = evaluateItems(items, m, T);
+  const evalResult = evaluateItems(items);
   const table = hourTable(items);
-  const gate = buildGate(items, m);
-  const model = fitWeighted(withHour(items, table, true, gate), items.map(it => it.y));
+  const mask = rareMask(items);
+  const model = fitWeighted(withHour(items, table, true, mask), items.map(it => it.y));
   return {
-    model, table, gate, mult: m, evalResult, samples: items.length, htfUsed: Boolean(makeHtf(htf, 1)),
+    model, table, mask, evalResult, samples: items.length, htfUsed: Boolean(makeHtf(htf, 1)),
     resid: centeredSorted(items.slice(-3000).map(it => it.r)),
-    window: { from: new Date(items[0].ts - T).toISOString(), to: new Date(items[items.length - 1].ts + T).toISOString() }
+    window: { from: new Date(closed[items[0].i].t).toISOString(), to: new Date(closed[items[items.length - 1].i + 1].t).toISOString() }
   };
 }
 
@@ -898,10 +703,9 @@ function liveShrink(symbol, interval) {
 }
 
 // ---------- live data ----------
-async function getBase(deps, symbol, interval) {
-  const B = BASE_TF[interval].b;
-  const hist = await deps.getCandles(symbol, B, 5000, ttlFor(interval));
-  const recent = await deps.getCandles(symbol, B, 200, 30e3);
+async function getSeries(deps, symbol, interval) {
+  const hist = await deps.getCandles(symbol, interval, 5000, ttlFor(interval));
+  const recent = await deps.getCandles(symbol, interval, 200, 30e3);
   const first = recent.length ? recent[0].t : Infinity;
   return hist.filter(c => c.t < first).concat(recent);
 }
@@ -912,13 +716,12 @@ async function getHtf(deps, symbol, interval) {
 }
 
 async function loadMarket(deps, symbol, interval) {
-  const bms = IV_MS[BASE_TF[interval].b];
-  const series = await getBase(deps, symbol, interval);
-  if (series.length < 400) throw new Error("Not enough market data for this pair and timeframe.");
+  const series = await getSeries(deps, symbol, interval);
+  if (series.length < 120) throw new Error("Not enough market data for this pair and timeframe.");
   const htf = await getHtf(deps, symbol, interval);
-  const now = Date.now(), last = series[series.length - 1];
-  const forming = now < last.t + bms;
-  return { series, last, htf, now, ageMinutes: Math.round((now - last.t) / 60e3), stale: now - last.t > Math.max(3 * IV_MS[interval], 3 * bms, 10 * 60e3), closed: forming ? series.slice(0, -1) : series };
+  const now = Date.now(), last = series[series.length - 1], ivMs = IV_MS[interval];
+  const forming = now < last.t + ivMs;
+  return { series, last, htf, now, stale: now - last.t > ivMs * 3, closed: forming ? series.slice(0, -1) : series };
 }
 function modelFor(symbol, interval, mk) {
   const key = symbol + "|" + interval;
@@ -934,40 +737,32 @@ function modelFor(symbol, interval, mk) {
 
 function verdictText(ev) {
   if (!ev || !ev.ok) return "No model test available.";
-  const base_ = `${ev.unseenAccuracyPct}% on ${ev.unseenSamples} unseen rows (about ${ev.independentSamples} independent, 95% range ${ev.ci95[0]}-${ev.ci95[1]}%)`;
-  const vs = ev.strategiesClearlyHelp ? " The technique readings clearly beat the plain indicator model." : " The technique readings did not clearly beat the plain indicator model.";
+  const base_ = `${ev.unseenAccuracyPct}% on ${ev.unseenSamples} unseen candles (95% range ${ev.ci95[0]}-${ev.ci95[1]}%)`;
+  const vs = ev.strategiesClearlyHelp ? " The strategy readings clearly beat the plain indicator model." : " The strategy readings did not clearly beat the plain indicator model.";
   if (ev.edgeDemonstrated) return `Edge demonstrated on unseen data: ${base_}.${vs} Still confirm it on the live scoreboard.`;
   if (ev.confidentCalls.edgeDemonstrated) return `Overall no edge (${base_}), but the more confident calls did beat 50% on unseen data: ${ev.confidentCalls.accuracyPct}% over ${ev.confidentCalls.n} calls. Treat low-confidence calls as coin flips.`;
   return `No demonstrable edge for this pair and timeframe: ${base_}. The UP/DOWN call is a lean, not a signal.`;
 }
 
-// The live row is built exactly like the training rows: bars of the full horizon length that END at the newest candle.
-function liveSnapshot(mk, interval, cached) {
-  const { b, m } = BASE_TF[interval], bms = IV_MS[b];
-  const tail = mk.series.slice(-Math.min(mk.series.length, 240 * m));
-  const bars = aggregateBack(tail, m, bms);
-  const last = tail[tail.length - 1];
-  if (bars.length < 70 || bars[bars.length - 1].e !== last.t + bms) {
-    throw new Error("Not enough continuous recent candles yet (the market may have just reopened). Try again in a few minutes.");
-  }
-  const L = bars.length - 1;
-  const ctx = makeCtx(bars);
-  const row = base.buildFeatures(bars)[L];
+function liveSnapshot(closed, htf, interval, cached) {
+  const ivMs = IV_MS[interval], L = closed.length - 1;
+  const ctx = makeCtx(closed);
+  const rows = base.buildFeatures(closed);
+  const row = rows[L];
   if (!row) throw new Error("Not enough recent candles to compute indicators.");
   const found = EXPERT_FNS.map(f => f(ctx, L));
-  const g = regimeOf(ctx.adx[L]);
-  const hb = htfBiasAt(makeHtf(mk.htf, HTF_MS[HTF[interval]]), bars[L].e);
-  const hbias = hourBias(cached.table, hourOf(bars[L].e));
-  const x = row.concat(found.map((f, e) => (cached.gate.open[e][g] ? f.v : 0)), [hb, hbias]);
-  return { x, found, hb, hbias, g, adx: ctx.adx[L], atr: ctx.atr[L] };
+  const hb = htfBiasAt(makeHtf(htf, HTF_MS[HTF[interval]]), closed[L].t + ivMs);
+  const hr = hourOf(closed[L].t + ivMs);
+  const hbias = hourBias(cached.table, hr);
+  const x = row.concat(found.map((f, e) => (cached.mask[e] ? f.v : 0)), [hb, hbias]);
+  return { x, found, hb, hbias, atr: ctx.atr[L] };
 }
 
 async function predictLive(deps, symbol, interval) {
   const mk = await loadMarket(deps, symbol, interval);
-  if (mk.stale) return { stale: true, dataTimestamp: new Date(mk.last.t).toISOString(), ageMinutes: mk.ageMinutes };
+  if (mk.stale) return { stale: true, dataTimestamp: new Date(mk.last.t).toISOString() };
   const cached = modelFor(symbol, interval, mk);
-  const snap = liveSnapshot(mk, interval, cached);
-  const g = snap.g;
+  const snap = liveSnapshot(mk.closed, mk.htf, interval, cached);
 
   const p0 = base.probUp(cached.model, snap.x);
   const up = p0 >= 0.5;
@@ -975,38 +770,30 @@ async function predictLive(deps, symbol, interval) {
   const z = Math.log(p0 / (1 - p0)) * shrink.s;
   const p = 1 / (1 + Math.exp(-z));
 
-  // Which techniques are actually driving this call: firing right now AND proven in this market state.
-  const used = EXPERTS.map((name, e) => ({ name, e, v: snap.found[e].v, why: snap.found[e].why })).filter(f => f.v && cached.gate.open[f.e][g]);
+  // Plain-language reasons: active strategy readings first, then the strongest model drivers.
+  const active = snap.found.map((f, e) => ({ name: EXPERTS[e], v: f.v, why: f.why })).filter(f => f.v);
   const aligned = f => (f.v > 0) === up;
-  const lines = used.sort((a, b) => (aligned(b) ? 1 : 0) - (aligned(a) ? 1 : 0))
-    .slice(0, 5).map(f => f.why + (aligned(f) ? "" : " (against the call)"));
-  if (!used.length) lines.push("No proven technique is firing right now, so the call rests on the indicator model and the learned biases.");
+  const lines = active.sort((a, b) => (aligned(b) ? 1 : 0) - (aligned(a) ? 1 : 0))
+    .slice(0, 4).map(f => f.why + (aligned(f) ? "" : " (against the call)"));
   const htfName = HTF[interval];
   if (htfName) lines.push(`Higher-timeframe (${htfName}) trend: ${snap.hb > 0 ? "bullish" : snap.hb < 0 ? "bearish" : "neutral"}${snap.hb !== 0 && (snap.hb > 0) !== up ? " (against the call)" : ""}`);
   const drivers = snap.x.map((v, j) => ({ name: FEATURE_NAMES[j], c: cached.model.w[j] * (v - cached.model.mean[j]) / cached.model.std[j] }))
     .sort((a, b) => Math.abs(b.c) - Math.abs(a.c)).slice(0, 2)
     .map(d => `${d.name} leans ${d.c >= 0 ? "UP" : "DOWN"}${(d.c >= 0) === up ? "" : " (against the call)"}`);
 
-  const strategies = EXPERTS.map((name, e) => {
-    const f = snap.found[e], st = cached.gate.stats[e][g], open = cached.gate.open[e][g], firing = f.v !== 0;
-    const status = !firing ? "not firing" : open ? "used" : st.fired < MIN_FIRINGS ? "skipped: too rare in this market state to trust yet" : "skipped: not proven in this market state";
-    return {
-      name, signal: f.v > 0 ? "UP" : f.v < 0 ? "DOWN" : "none", why: f.why || null,
-      usedNow: firing && open, status,
-      inThisMarketState: { regime: REGIMES[g], timesFired: st.fired, hitRatePct: st.hitRatePct },
-      weight: +cached.model.w[BASE_N + e].toFixed(3)
-    };
-  }).concat([{
-    name: "Higher-timeframe bias", signal: snap.hb > 0 ? "UP" : snap.hb < 0 ? "DOWN" : "none", usedNow: snap.hb !== 0, status: snap.hb !== 0 ? "used" : "not firing",
+  const strategies = EXPERTS.map((name, e) => ({
+    name, signal: snap.found[e].v > 0 ? "UP" : snap.found[e].v < 0 ? "DOWN" : "none",
+    why: snap.found[e].why || null, weight: +cached.model.w[BASE_N + e].toFixed(3),
+    learned: cached.mask[e] // false = too rare on this market so far to learn from yet
+  })).concat([{
+    name: "Higher-timeframe bias", signal: snap.hb > 0 ? "UP" : snap.hb < 0 ? "DOWN" : "none",
     why: htfName ? `${htfName} trend` : "not available", weight: +cached.model.w[BASE_N + EXPERTS.length].toFixed(3)
   }]);
 
   return {
     stale: false, up, p, p0, confidence: Math.max(p, 1 - p), price: mk.last.c, last: mk.last, atr: snap.atr, resid: cached.resid,
     reasons: lines.concat(drivers), strategies, shrink, evalResult: cached.evalResult, trainSamples: cached.samples,
-    trainedAt: new Date(cached.at).toISOString(), htfInterval: htfName || null, htfBias: snap.hb,
-    engineSetup: (() => { const f = snap.found[EXPERTS.length - 1]; return { setup: f.v > 0 ? "BUY" : f.v < 0 ? "SELL" : "none", detail: f.why || "No engine setup right now (waiting is a valid call for the engine)", agreesWithPrediction: f.v === 0 ? null : (f.v > 0) === up }; })(),
-    marketState: { regime: REGIMES[g], adx: snap.adx == null ? null : +snap.adx.toFixed(1) }, techniquesUsed: used.length
+    trainedAt: new Date(cached.at).toISOString(), htfInterval: htfName || null, htfBias: snap.hb
   };
 }
 
@@ -1039,7 +826,7 @@ function registerLearner(app, deps) {
       await resolveDue(deps); // learn from every prediction whose time is up before making the next one
       const r = await predictLive(deps, symbol, interval);
       if (r.stale) {
-        return res.status(200).json({ symbol, interval, direction: "NO DATA", error: `The newest candle from the data provider is ${r.ageMinutes} minutes old, so no prediction was made. If this market is open (crypto is 24/7), the data feed is lagging; try again in a minute.`, dataTimestamp: r.dataTimestamp });
+        return res.status(200).json({ symbol, interval, direction: "NO DATA", error: "Latest candle is stale - the market looks closed, so no prediction was made.", dataTimestamp: r.dataTimestamp });
       }
 
       const now = Date.now();
@@ -1050,7 +837,6 @@ function registerLearner(app, deps) {
         askedAt: new Date(now).toISOString(), resolvesAt: new Date(resolvesAt).toISOString(),
         dataTimestamp: new Date(r.last.t).toISOString(),
         strategies: r.strategies,
-        marketState: r.marketState, signalEngine: r.engineSetup, techniquesUsedInThisCall: r.techniquesUsed,
         higherTimeframe: { interval: r.htfInterval, bias: r.htfBias > 0 ? "bullish" : r.htfBias < 0 ? "bearish" : "neutral" },
         learning: {
           modelTrainedAt: r.trainedAt, trainingCandles: r.trainSamples,
@@ -1060,7 +846,7 @@ function registerLearner(app, deps) {
         },
         verdict: verdictText(ev), modelTest: ev
       };
-      const stratSnap = r.strategies.map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0, used: s.usedNow }));
+      const stratSnap = r.strategies.map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 }));
 
       if (target !== null) {
         // ---- target-price mode: will price be ABOVE or BELOW `target` when the time is up? ----
@@ -1091,8 +877,6 @@ function registerLearner(app, deps) {
           targetPrice: target, distance: +d.toFixed(6), distanceInAtr: +k.toFixed(2),
           probabilityAbovePct: +(pAbove * 100).toFixed(1), probabilityBelowPct: +((1 - pAbove) * 100).toFixed(1),
           confidencePct: +(confidence * 100).toFixed(1),
-          modelLean: { direction: r.up ? "UP" : "DOWN", probabilityUpPct: +(r.p * 100).toFixed(1), meaning: "The forecast on its own, before the distance to your target is taken into account." },
-          distanceDriven: Math.abs(k) >= 1.5,
           grade, reasons, logged: !recent,
           note: "Probability uses the model's up/down lean plus the real distribution of this market's next-candle moves. If your broker's price differs from the data provider's, enter the target from your broker. Target-price calls are scored separately (targetCalls on /api/predictions)."
         });
@@ -1117,7 +901,6 @@ function registerLearner(app, deps) {
         ...common, direction,
         call: `Price will be ${r.up ? "ABOVE" : "BELOW"} ${r.price} at ${new Date(resolvesAt).toISOString()}`,
         probabilityUpPct: +(r.p * 100).toFixed(1),
-        modelProbabilityUpPct: +(r.p0 * 100).toFixed(1), // the model's own number, before any live-results calibration
         confidencePct: +(r.confidence * 100).toFixed(1),
         grade, reasons: r.reasons, logged: !recent,
         note: "Built from this pair's real candles: strategy detectors + indicators, learned weights, tested on unseen data above. The live scoreboard (/api/predictions) is the final judge."
@@ -1187,7 +970,6 @@ function registerLearner(app, deps) {
         verdict: verdictText(ev),
         modelTest: ev,
         strongestInfluences: weights.slice(0, 8),
-        techniqueSelection: EXPERTS.map((name, e) => ({ name, byMarketState: REGIMES.map((rg, g) => ({ regime: rg, allowed: cached.gate.open[e][g], ...cached.gate.stats[e][g] })) })),
         liveFeedback: {
           resolvedPredictions: live.n, liveHitRatePct: live.liveHitRatePct ?? null, averageConfidencePct: live.avgConfidencePct ?? null,
           confidenceAdjustmentFactor: +live.s.toFixed(2),
@@ -1203,4 +985,4 @@ function registerLearner(app, deps) {
   });
 }
 
-module.exports = { registerLearner, _test: { makeCtx, EXPERT_FNS, EXPERTS, makeHtf, htfBiasAt, buildItems, evaluateItems, buildGate, aggregateBack, fitWeighted, liveShrink } };
+module.exports = { registerLearner, _test: { makeCtx, EXPERT_FNS, EXPERTS, makeHtf, htfBiasAt, buildItems, evaluateItems, fitWeighted, liveShrink } };
