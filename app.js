@@ -212,7 +212,6 @@ function renderScanAll(found, watching, quiet, failed, done, total) {
 let predictButton = document.getElementById("predict");
 let predictResult = document.getElementById("predictResult");
 let predictBoard = document.getElementById("predictBoard");
-let predictTarget = document.getElementById("predictTarget");
 if (!predictButton && result) {
   predictButton = document.createElement("button");
   predictButton.id = "predict";
@@ -227,46 +226,8 @@ if (!predictButton && result) {
   predictBoard.id = "predictBoard";
   predictBoard.className = "result";
   predictBoard.innerHTML = `<strong>Live scoreboard</strong><p>Loading…</p>`;
-  // Target price box: optional pair override + target price. Leave the price empty for a normal prediction.
-  predictTarget = document.createElement("div");
-  predictTarget.id = "predictTarget";
-  predictTarget.innerHTML = `
-    <label for="predictPair">Other market (optional)</label>
-    <input id="predictPair" type="text" list="predictPairs" placeholder="Uses the instrument above. Or type bitcoin, SOL/USD, gbpusd…" autocapitalize="characters" autocomplete="off">
-    <datalist id="predictPairs"><option value="BTC/USD"><option value="ETH/USD"><option value="SOL/USD"><option value="XRP/USD"><option value="EUR/USD"><option value="GBP/USD"><option value="USD/JPY"><option value="AUD/USD"><option value="USD/CAD"><option value="USD/CHF"><option value="EUR/GBP"><option value="EUR/JPY"><option value="NZD/USD"><option value="GBP/JPY"></datalist>
-    <label for="predictPrice">Target price (optional)</label>
-    <div class="trow">
-      <input id="predictPrice" type="text" inputmode="decimal" placeholder="e.g. 1.0765. Empty = compare with price now" autocomplete="off">
-      <button type="button" id="predictFill">Use market price</button>
-    </div>
-    <p class="thint">Type the price your broker shows. The result says whether price will finish ABOVE or BELOW it when the timeframe ends.</p>`;
-  result.after(predictTarget, predictButton, predictResult, predictBoard);
+  result.after(predictButton, predictResult, predictBoard);
 }
-
-const PAIR_ALIASES = { BITCOIN: "BTC/USD", BTC: "BTC/USD", ETHEREUM: "ETH/USD", ETH: "ETH/USD", SOLANA: "SOL/USD", SOL: "SOL/USD", XRP: "XRP/USD", RIPPLE: "XRP/USD", GOLD: "XAU/USD" };
-function predictSymbol() {
-  const box = document.getElementById("predictPair");
-  let v = box ? box.value.trim().toUpperCase().replace(/\s+/g, "") : "";
-  if (!v) return document.getElementById("asset").value;
-  if (PAIR_ALIASES[v]) return PAIR_ALIASES[v];
-  if (v.indexOf("/") < 0 && /^[A-Z]{6}$/.test(v)) return v.slice(0, 3) + "/" + v.slice(3);
-  return v;
-}
-
-const predictFill = document.getElementById("predictFill");
-if (predictFill) predictFill.addEventListener("click", async () => {
-  predictFill.disabled = true;
-  try {
-    const response = await fetch(API_BASE + "/api/price?symbol=" + encodeURIComponent(predictSymbol()));
-    const data = await response.json();
-    if (!response.ok || !data.price) throw new Error(data.error || "Couldn't get the price");
-    document.getElementById("predictPrice").value = String(Number(Number(data.price).toPrecision(7)));
-  } catch (e) {
-    predictResult.innerHTML = `<strong>NO PRICE</strong><p>${escapeHtml(e.message)}</p>`;
-  } finally {
-    predictFill.disabled = false;
-  }
-});
 
 function ciText(ci) { return ci && ci[0] != null ? ` (95% range ${ci[0]}-${ci[1]}%)` : ""; }
 
@@ -279,17 +240,12 @@ async function loadBoard() {
     const o = data.scoreboard.overall;
     const rows = Object.entries(data.scoreboard.byTimeframe).map(([iv, t]) =>
       `<li>${escapeHtml(iv)}: ${t.wins}W / ${t.losses}L${t.hitRatePct != null ? " · " + t.hitRatePct + "%" : ""}${t.pending ? " · " + t.pending + " pending" : ""}</li>`).join("");
-    const tc = data.scoreboard.targetCalls;
-    const targetLine = tc && (tc.resolved || tc.pending)
-      ? `<p>Target-price calls: ${tc.resolved ? `${tc.wins} wins / ${tc.losses} losses = ${escapeHtml(tc.hitRatePct)}%` : "none finished yet"}${tc.pending ? ` · ${tc.pending} pending` : ""}</p>`
-      : "";
     predictBoard.innerHTML = `<strong>Live scoreboard</strong>
       <p>${o.resolved
         ? `${o.wins} wins / ${o.losses} losses = ${escapeHtml(o.hitRatePct)}%${escapeHtml(ciText(o.ci95))}`
         : "No finished predictions yet."}
       ${o.pending ? `<br>${o.pending} waiting for their time to end` : ""}</p>
       ${rows ? `<ul class="why">${rows}</ul>` : ""}
-      ${targetLine}
       <p>Each prediction is checked against the real price when its time is up. Needs ~100 finished predictions to mean much. 50% is a coin flip.</p>`;
   } catch (e) {
     predictBoard.innerHTML = `<strong>Live scoreboard</strong><p>${escapeHtml(e.message)}</p>`;
@@ -297,13 +253,11 @@ async function loadBoard() {
 }
 
 if (predictButton) predictButton.addEventListener("click", async () => {
-  const symbol = predictSymbol();
+  const symbol = document.getElementById("asset").value;
   const interval = document.getElementById("interval").value;
-  const priceBox = document.getElementById("predictPrice");
-  const target = priceBox ? priceBox.value.trim() : "";
   try {
     const d = await callApi(
-      `/api/predict?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}` + (target ? `&target=${encodeURIComponent(target)}` : ""),
+      `/api/predict?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}`,
       predictButton, "Predict price direction", "Training on real history…"
     );
     if (d.direction === "NO DATA") {
@@ -315,14 +269,10 @@ if (predictButton) predictButton.addEventListener("click", async () => {
       ? `<p>On ${escapeHtml(m.unseenSamples)} unseen candles this model was right ${escapeHtml(m.unseenAccuracyPct)}% of the time${escapeHtml(ciText(m.ci95))}. Coin flip = 50%.</p>`
       : "";
     const reasons = (d.reasons || []).map(x => `<li>${escapeHtml(x)}</li>`).join("");
-    const isTarget = d.mode === "target";
-    const detail = isTarget
-      ? `<p>Price now: ${escapeHtml(d.currentPrice)}<br>Target: ${escapeHtml(d.targetPrice)} (${escapeHtml(Math.abs(d.distanceInAtr))} ATR ${d.distance > 0 ? "above" : "below"} price now)<br>Chance ABOVE: ${escapeHtml(d.probabilityAbovePct)}% · Chance BELOW: ${escapeHtml(d.probabilityBelowPct)}%<br>Time is up at ${escapeHtml(new Date(d.resolvesAt).toLocaleTimeString())}</p>`
-      : `<p>Price now: ${escapeHtml(d.currentPrice)}<br>${escapeHtml(d.direction === "UP" ? "Expected ABOVE" : "Expected BELOW")} that price at ${escapeHtml(new Date(d.resolvesAt).toLocaleTimeString())}</p>`;
     predictResult.innerHTML = `
-      <div class="direction">${escapeHtml(d.direction)}${isTarget ? " " + escapeHtml(d.targetPrice) : ""}</div>
+      <div class="direction">${escapeHtml(d.direction)}</div>
       <strong>${escapeHtml(d.symbol)} · ${escapeHtml(d.interval)} · ${escapeHtml(d.confidencePct)}% model confidence</strong>
-      ${detail}
+      <p>Price now: ${escapeHtml(d.currentPrice)}<br>${escapeHtml(d.direction === "UP" ? "Expected ABOVE" : "Expected BELOW")} that price at ${escapeHtml(new Date(d.resolvesAt).toLocaleTimeString())}</p>
       <p><b>${escapeHtml(d.grade)}</b><br>${escapeHtml(d.verdict)}</p>
       ${test}
       ${reasons ? `<ul class="why">${reasons}</ul>` : ""}
