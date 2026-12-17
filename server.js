@@ -13,14 +13,7 @@ app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.TWELVE_DATA_API_KEY;
-
-// Where saved data lives. On Render, point DATA_DIR at a persistent disk (e.g. /var/data) so
-// history and learning survive restarts and redeploys. Without it, files go next to this
-// script, which Render's free plan wipes on every restart.
-const DATA_DIR = process.env.DATA_DIR || __dirname;
-try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
-process.env.DATA_DIR = DATA_DIR; // learner.js reads this too
-const HISTORY_FILE = path.join(DATA_DIR, "history.json");
+const HISTORY_FILE = path.join(__dirname, "history.json");
 
 // ---------- helpers ----------
 const INTERVALS = {
@@ -69,8 +62,6 @@ async function getCandles(symbol, interval, size = 200, ttlMs = 45e3) {
   const key = symbol + "|" + interval + "|" + size;
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < ttlMs) return hit.candles;
-  // Drop expired entries so memory doesn't grow as more pairs/timeframes get requested.
-  for (const [k, v] of cache) if (Date.now() - v.at > v.ttl) cache.delete(k);
 
   const url = "https://api.twelvedata.com/time_series?" + new URLSearchParams({
     symbol, interval, outputsize: String(size), timezone: "UTC", apikey: API_KEY
@@ -82,48 +73,17 @@ async function getCandles(symbol, interval, size = 200, ttlMs = 45e3) {
   }
   const candles = json.values.map(v => ({
     t: Date.parse(v.datetime.replace(" ", "T") + "Z"),
-    o: +v.open, h: +v.high, l: +v.low, c: +v.close, v: Number(v.volume) || 0
+    o: +v.open, h: +v.high, l: +v.low, c: +v.close
   })).filter(c => Number.isFinite(c.c)).reverse(); // oldest -> newest
-  cache.set(key, { at: Date.now(), ttl: ttlMs, candles });
+  cache.set(key, { at: Date.now(), candles });
   return candles;
 }
 
 // ---------- signal history & outcome tracking ----------
 let history = [];
 try { history = JSON.parse(fs.readFileSync(HISTORY_FILE, "utf8")); } catch (_) {}
-
-// Optional permanent copy in Upstash Redis (same two settings learner.js uses), so signal history
-// also survives Render restarts on the free plan. Does nothing if the settings aren't there.
-const UP_URL = process.env.UPSTASH_REDIS_REST_URL, UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
-const UP_KEY = "bezelboy_signal_history";
-let remoteReady = !(UP_URL && UP_TOKEN), historyTimer = null;
-(async () => {
-  if (remoteReady) return;
-  try {
-    const r = await fetch(`${UP_URL}/get/${UP_KEY}`, { headers: { Authorization: `Bearer ${UP_TOKEN}` } });
-    const j = await r.json();
-    if (j && typeof j.result === "string") {
-      const arr = JSON.parse(j.result);
-      if (Array.isArray(arr) && arr.length >= history.length) history = arr;
-    }
-  } catch (_) {}
-  remoteReady = true; // only start saving once the old copy has been loaded, so it can't be overwritten
-})();
-function pushRemoteHistory() {
-  if (!UP_URL || !UP_TOKEN || !remoteReady) return;
-  clearTimeout(historyTimer);
-  historyTimer = setTimeout(async () => {
-    try { await fetch(`${UP_URL}/set/${UP_KEY}`, { method: "POST", headers: { Authorization: `Bearer ${UP_TOKEN}` }, body: JSON.stringify(history.slice(-500)) }); } catch (_) {}
-  }, 2000);
-}
-
 function saveHistory() {
-  pushRemoteHistory();
-  try {
-    // Write to a temp file then rename, so a restart mid-write can't leave a corrupt file.
-    fs.writeFileSync(HISTORY_FILE + ".tmp", JSON.stringify(history.slice(-500)));
-    fs.renameSync(HISTORY_FILE + ".tmp", HISTORY_FILE);
-  } catch (_) {}
+  try { fs.writeFileSync(HISTORY_FILE, JSON.stringify(history.slice(-500))); } catch (_) {}
 }
 
 async function resolveOutcomes() {
@@ -178,7 +138,7 @@ app.get("/api/signal", async (req, res) => {
     const sym = normalizeSymbol(req.query.symbol || req.query.asset);
     if (sym.error) return res.status(422).json({ error: sym.error, direction: "NO DATA" });
     const interval = normalizeInterval(req.query.interval || req.query.timeframe);
-    if (!interval) return res.status(422).json({ error: "That timeframe is not supported yet. Use 1, 5, 15, 30, 45 minutes, 1 hour or 4 hours.", direction: "NO DATA" });
+    if (!interval) return res.status(422).json({ error: "That timeframe is not supported yet. Use 1, 5, 15, 30 minutes or 1 hour.", direction: "NO DATA" });
 
     const candles = await getCandles(sym.symbol, interval);
     const last = candles[candles.length - 1];
