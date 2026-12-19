@@ -15,6 +15,8 @@
 //  4. Logs every prediction, checks it against the real price when the time is up, and learns from the
 //     misses: if live results are worse than the model's confidence, it automatically shrinks its
 //     confidence until the live record catches up.
+//  5. Market state (see market-blend.js): before answering, it also reads the stable/volatile meter, volume
+//     and live movement, and combines them with everything above. Nothing above is removed or replaced.
 //
 // Install: in server.js, call registerLearner(...) BEFORE registerPredict(...). It takes over
 // /api/predict and /api/predictions with the same response fields, and adds /api/learning.
@@ -25,6 +27,7 @@
 const fs = require("fs");
 const path = require("path");
 const base = require("./predict");
+const blend = require("./market-blend");
 
 const IV_MS = { "1min": 60e3, "5min": 300e3, "15min": 900e3, "30min": 1800e3, "45min": 2700e3, "1h": 3600e3, "4h": 14400e3 };
 // Top-down: the higher timeframe that sets the bias for each trading timeframe.
@@ -626,6 +629,8 @@ function liveSnapshot(closed, htf, interval, cached) {
 async function predictLive(deps, symbol, interval) {
   const mk = await loadMarket(deps, symbol, interval);
   if (mk.stale) return { stale: true, dataTimestamp: new Date(mk.last.t).toISOString() };
+  // Market state (stable/volatile meter, volume, live movement): read while the model below loads. Never throws.
+  const msPromise = blend.fetchSafe(symbol, interval);
   const cached = modelFor(symbol, interval, mk);
   const snap = liveSnapshot(mk.closed, mk.htf, interval, cached);
 
@@ -644,10 +649,12 @@ async function predictLive(deps, symbol, interval) {
   }
 
   const p0 = base.probUp(cached.model, snap.x);
-  const up = p0 >= 0.5;
   const shrink = liveShrink(symbol, interval);
   const z = Math.log(p0 / (1 - p0)) * shrink.s;
-  const p = 1 / (1 + Math.exp(-z));
+  // Everything above is the model exactly as before. Now combine it with the market-state reading (market-blend.js).
+  const mixed = blend.apply(z, await msPromise);
+  const p = mixed.p;
+  const up = p >= 0.5;
 
   // Plain-language reasons: active strategy readings first, then the strongest model drivers.
   const active = snap.found.map((f, e) => ({ name: EXPERTS[e], v: f.v, why: f.why })).filter(f => f.v);
@@ -670,8 +677,9 @@ async function predictLive(deps, symbol, interval) {
 
   return {
     stale: false, up, p, p0, confidence: Math.max(p, 1 - p), price, priceSource, priceFetchedAt, priceWarning, last: mk.last,
-    reasons: lines.concat(drivers), strategies, shrink, evalResult: cached.evalResult, trainSamples: cached.samples,
-    trainedAt: new Date(cached.at).toISOString(), htfInterval: htfName || null, htfBias: snap.hb
+    reasons: lines.concat(drivers, mixed.lines), strategies, shrink, evalResult: cached.evalResult, trainSamples: cached.samples,
+    trainedAt: new Date(cached.at).toISOString(), htfInterval: htfName || null, htfBias: snap.hb,
+    marketState: mixed.info, msLog: mixed.log
   };
 }
 
@@ -711,7 +719,8 @@ function registerLearner(app, deps) {
         log.push({
           id: now, symbol, interval, direction, pUp: +r.p.toFixed(4), confidence: +r.confidence.toFixed(4), grade,
           price: r.price, askedAt: now, resolvesAt,
-          strategies: r.strategies.map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 }))
+          strategies: r.strategies.map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 })),
+          ms: r.msLog
         });
         saveLog();
       }
@@ -731,6 +740,7 @@ function registerLearner(app, deps) {
         dataTimestamp: new Date(r.last.t).toISOString(),
         reasons: r.reasons,
         strategies: r.strategies,
+        marketState: r.marketState,
         higherTimeframe: { interval: r.htfInterval, bias: r.htfBias > 0 ? "bullish" : r.htfBias < 0 ? "bearish" : "neutral" },
         learning: {
           modelTrainedAt: r.trainedAt, trainingCandles: r.trainSamples,
@@ -755,6 +765,7 @@ function registerLearner(app, deps) {
       res.json({
         scoreboard: scoreboard(), recent: log.slice(-30).reverse(),
         strategyLiveResults: liveStrategyStats(log),
+        marketStateBlend: blend.check(log),
         note: "Hit rate needs at least ~100 resolved predictions before it means much. Predictions are kept on the server's disk (or in Upstash if you set it up), and free hosts can wipe the disk on restart."
       });
     } catch (err) {
