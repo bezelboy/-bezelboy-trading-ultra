@@ -58,7 +58,7 @@ async function callApi(path, button, idleText, busyText) {
   button.textContent = busyText;
   const hint = setTimeout(() => { button.textContent = "Server waking up, can take up to a minute…"; }, 8000);
   try {
-    const response = await fetch(API_BASE + path);
+    const response = await fetch(API_BASE + path + (path.includes("?") ? "&" : "?") + "_=" + Date.now(), { cache: "no-store" });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Analysis service unavailable");
     return data;
@@ -159,7 +159,7 @@ if (scanAllButton) scanAllButton.addEventListener("click", async () => {
       let d = null;
       for (let attempt = 0; attempt < 2 && !d; attempt++) {
         try {
-          const response = await fetch(API_BASE + "/api/scan?symbol=" + encodeURIComponent(sym));
+          const response = await fetch(API_BASE + "/api/scan?symbol=" + encodeURIComponent(sym) + "&_=" + Date.now(), { cache: "no-store" });
           const data = await response.json();
           if (!response.ok) throw new Error(data.error || "Scan failed");
           // Provider rate limit shows up as ERROR rows: wait a minute and retry once.
@@ -250,7 +250,7 @@ function renderHistory(recent) {
 async function loadBoard() {
   if (!predictBoard) return;
   try {
-    const response = await fetch(API_BASE + "/api/predictions");
+    const response = await fetch(API_BASE + "/api/predictions?_=" + Date.now(), { cache: "no-store" });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Scoreboard unavailable");
     renderHistory(data.recent || []);

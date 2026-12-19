@@ -10,6 +10,11 @@ const { registerLearner } = require("./learner");
 const app = express();
 app.use(cors());
 app.use(express.json());
+// API answers must always be fresh (prices change every second), so tell browsers and proxies not to cache them.
+app.use((req, res, next) => {
+  if (req.path.startsWith("/api/")) res.set("Cache-Control", "no-store, max-age=0");
+  next();
+});
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.TWELVE_DATA_API_KEY;
@@ -286,6 +291,43 @@ app.get("/api/price-check", async (req, res) => {
     res.json(out);
   } catch (err) {
     res.status(502).json({ error: err.message || "Price check error." });
+  }
+});
+
+// Asks several exchange feeds for the price at the SAME moment so you can pick the one that matches your chart.
+// Example: /api/price-compare?symbol=BTC/USD&compare=47224.47   (compare = the price you see on TradingView right now)
+app.get("/api/price-compare", async (req, res) => {
+  try {
+    if (!API_KEY) return res.status(503).json({ error: "Market data key is not configured on the server." });
+    const sym = normalizeSymbol(req.query.symbol || "BTC/USD");
+    if (sym.error) return res.status(422).json({ error: sym.error });
+    const list = req.query.exchanges
+      ? String(req.query.exchanges).split(",").map(x => x.trim()).filter(Boolean).slice(0, 6)
+      : ["Coinbase Pro", "Binance", "Kraken", "Bitstamp", "Bitfinex"];
+    const target = Number(req.query.compare);
+    const ask = async name => {
+      const params = { symbol: sym.symbol, apikey: API_KEY, dp: "8" };
+      if (name !== "default") params.exchange = name;
+      try {
+        const j = await (await fetch("https://api.twelvedata.com/price?" + new URLSearchParams(params))).json();
+        const price = Number(j.price);
+        if (!Number.isFinite(price)) return { exchange: name, error: j.message || "No price returned." };
+        const row = { exchange: name, price };
+        if (Number.isFinite(target)) row.differenceFromYourChart = +(price - target).toFixed(2);
+        return row;
+      } catch (e) { return { exchange: name, error: e.message }; }
+    };
+    const rows = await Promise.all(["default", ...list].map(ask));   // same moment for every feed
+    const ok = rows.filter(r => r.price != null);
+    if (Number.isFinite(target)) ok.sort((a, b) => Math.abs(a.differenceFromYourChart) - Math.abs(b.differenceFromYourChart));
+    res.json({
+      symbol: sym.symbol, checkedAt: new Date().toISOString(),
+      closestToYourChart: Number.isFinite(target) && ok.length ? ok[0].exchange : null,
+      results: Number.isFinite(target) ? ok.concat(rows.filter(r => r.price == null)) : rows,
+      next: "Set the closest exchange as CRYPTO_EXCHANGE on Render (use the exact name shown here), then redeploy. 'default' is what the bot uses now. Feeds differ by a few dollars even when set correctly."
+    });
+  } catch (err) {
+    res.status(502).json({ error: err.message || "Price compare error." });
   }
 });
 
