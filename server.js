@@ -57,6 +57,27 @@ function num(v, def, lo, hi) {
 }
 
 // ---------- market data (Twelve Data) with a short cache ----------
+// Optional: set CRYPTO_EXCHANGE on Render (for example Coinbase or Binance) to pin crypto prices to the
+// exchange you compare against. Leave it unset to use Twelve Data's default feed.
+const CRYPTO_BASES = ["BTC", "ETH", "LTC", "XRP", "SOL", "DOGE", "ADA", "BNB", "DOT", "AVAX", "LINK", "MATIC"];
+function isCrypto(symbol) { return CRYPTO_BASES.includes(String(symbol).split("/")[0]); }
+function exchangeParam(symbol) {
+  const ex = process.env.CRYPTO_EXCHANGE;
+  return ex && isCrypto(symbol) ? { exchange: ex } : {};
+}
+
+// Latest price at THIS moment (never cached): used as the "price now" for every prediction.
+async function getLivePrice(symbol) {
+  const url = "https://api.twelvedata.com/price?" + new URLSearchParams({ symbol, apikey: API_KEY, dp: "8", ...exchangeParam(symbol) });
+  const res = await fetch(url);
+  const json = await res.json();
+  const price = Number(json.price);
+  if (json.status === "error" || !Number.isFinite(price) || price <= 0) {
+    throw new Error(json.message || "Live price unavailable.");
+  }
+  return { price, at: Date.now(), exchange: process.env.CRYPTO_EXCHANGE && isCrypto(symbol) ? process.env.CRYPTO_EXCHANGE : null };
+}
+
 const cache = new Map();
 async function getCandles(symbol, interval, size = 200, ttlMs = 45e3) {
   const key = symbol + "|" + interval + "|" + size;
@@ -64,7 +85,7 @@ async function getCandles(symbol, interval, size = 200, ttlMs = 45e3) {
   if (hit && Date.now() - hit.at < ttlMs) return hit.candles;
 
   const url = "https://api.twelvedata.com/time_series?" + new URLSearchParams({
-    symbol, interval, outputsize: String(size), timezone: "UTC", apikey: API_KEY
+    symbol, interval, outputsize: String(size), timezone: "UTC", apikey: API_KEY, ...exchangeParam(symbol)
   });
   const res = await fetch(url);
   const json = await res.json();
@@ -234,12 +255,39 @@ registerScan(app, { apiKey: API_KEY, getCandles, normalizeSymbol });
 // Learning layer (see learner.js). Registered BEFORE registerPredict on purpose: it takes over
 // /api/predict and /api/predictions (same response fields, plus strategies and learning info)
 // and adds /api/learning. Example: /api/learning?symbol=EUR/USD&interval=5min
-registerLearner(app, { apiKey: API_KEY, getCandles, normalizeSymbol, normalizeInterval });
+registerLearner(app, { apiKey: API_KEY, getCandles, getLivePrice, normalizeSymbol, normalizeInterval });
 
 // Predicts whether price will be ABOVE or BELOW the current price when the timeframe ends,
 // scores the model on unseen data, and keeps a live scoreboard (see predict.js). Example:
 //   /api/predict?symbol=EUR/USD&interval=5min
 registerPredict(app, { apiKey: API_KEY, getCandles, normalizeSymbol, normalizeInterval });
+
+// Shows exactly which price feed the bot reads and how fresh it is. Open it and compare with your exchange.
+// Example: /api/price-check?symbol=BTC/USD
+app.get("/api/price-check", async (req, res) => {
+  try {
+    if (!API_KEY) return res.status(503).json({ error: "Market data key is not configured on the server." });
+    const sym = normalizeSymbol(req.query.symbol || "BTC/USD");
+    if (sym.error) return res.status(422).json({ error: sym.error });
+    const out = { symbol: sym.symbol, checkedAt: new Date().toISOString(), pinnedExchange: process.env.CRYPTO_EXCHANGE && isCrypto(sym.symbol) ? process.env.CRYPTO_EXCHANGE : null };
+    try { const p = await getLivePrice(sym.symbol); out.livePrice = p.price; }
+    catch (e) { out.livePriceError = e.message; }
+    try {
+      const q = await (await fetch("https://api.twelvedata.com/quote?" + new URLSearchParams({ symbol: sym.symbol, interval: "1min", apikey: API_KEY, dp: "8", ...exchangeParam(sym.symbol) }))).json();
+      out.quote = q.status === "error" ? { error: q.message } : { exchange: q.exchange, close: q.close, datetime: q.datetime, last_quote_at: q.last_quote_at, is_market_open: q.is_market_open };
+    } catch (e) { out.quote = { error: e.message }; }
+    try {
+      const c = await getCandles(sym.symbol, "1min", 2, 0);
+      const last = c[c.length - 1];
+      out.lastOneMinuteCandle = { time: new Date(last.t).toISOString(), close: last.c, ageSeconds: Math.round((Date.now() - last.t) / 1000) };
+      if (out.livePrice) out.differenceVsLive = +(last.c - out.livePrice).toFixed(4);
+    } catch (e) { out.lastOneMinuteCandle = { error: e.message }; }
+    out.how = "livePrice is what predictions use as 'price now'. Compare it with your exchange. A gap of a few dollars on BTC is normal between exchanges; set CRYPTO_EXCHANGE on Render to match yours.";
+    res.json(out);
+  } catch (err) {
+    res.status(502).json({ error: err.message || "Price check error." });
+  }
+});
 
 // Replays the engine's rules over real historical candles from Twelve Data.
 // Example: /api/backtest?symbol=EUR/USD&interval=15min

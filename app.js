@@ -231,12 +231,29 @@ if (!predictButton && result) {
 
 function ciText(ci) { return ci && ci[0] != null ? ` (95% range ${ci[0]}-${ci[1]}%)` : ""; }
 
+// ---- Real prediction records (from the server's log, checked against real prices) ----
+function renderHistory(recent) {
+  const el = document.getElementById("history");
+  if (!el) return;
+  if (!recent.length) {
+    el.textContent = "No predictions yet. Tap Predict price direction to log one. Each is checked against the real price when its time ends.";
+    return;
+  }
+  el.innerHTML = recent.slice(0, 10).map(p => {
+    const exit = p.exitPrice != null ? " → " + p.exitPrice : "";
+    const conf = p.confidence != null ? " · " + (Math.round(p.confidence * 1000) / 10) + "% model confidence" : "";
+    return `<div class="tf"><div class="tfhead"><b>${escapeHtml(p.symbol)} · ${escapeHtml(p.interval)}</b><span>${escapeHtml(p.direction)} → ${escapeHtml(p.outcome || "pending")}</span></div>
+      <small>${escapeHtml(new Date(p.askedAt).toLocaleString())} · price ${escapeHtml(p.price)}${escapeHtml(exit)}${escapeHtml(conf)}</small></div>`;
+  }).join("");
+}
+
 async function loadBoard() {
   if (!predictBoard) return;
   try {
     const response = await fetch(API_BASE + "/api/predictions");
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Scoreboard unavailable");
+    renderHistory(data.recent || []);
     const o = data.scoreboard.overall;
     const rows = Object.entries(data.scoreboard.byTimeframe).map(([iv, t]) =>
       `<li>${escapeHtml(iv)}: ${t.wins}W / ${t.losses}L${t.hitRatePct != null ? " · " + t.hitRatePct + "%" : ""}${t.pending ? " · " + t.pending + " pending" : ""}</li>`).join("");
@@ -272,7 +289,7 @@ if (predictButton) predictButton.addEventListener("click", async () => {
     predictResult.innerHTML = `
       <div class="direction">${escapeHtml(d.direction)}</div>
       <strong>${escapeHtml(d.symbol)} · ${escapeHtml(d.interval)} · ${escapeHtml(d.confidencePct)}% model confidence</strong>
-      <p>Price now: ${escapeHtml(d.currentPrice)}<br>${escapeHtml(d.direction === "UP" ? "Expected ABOVE" : "Expected BELOW")} that price at ${escapeHtml(new Date(d.resolvesAt).toLocaleTimeString())}</p>
+      <p>Price now: ${escapeHtml(d.currentPrice)}${d.priceSource ? `<br><small>${escapeHtml(d.priceSource)}${d.priceFetchedAt ? " · " + escapeHtml(new Date(d.priceFetchedAt).toLocaleTimeString()) : ""}</small>` : ""}<br>${escapeHtml(d.direction === "UP" ? "Expected ABOVE" : "Expected BELOW")} that price at ${escapeHtml(new Date(d.resolvesAt).toLocaleTimeString())}</p>
       <p><b>${escapeHtml(d.grade)}</b><br>${escapeHtml(d.verdict)}</p>
       ${test}
       ${reasons ? `<ul class="why">${reasons}</ul>` : ""}

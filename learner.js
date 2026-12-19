@@ -629,6 +629,20 @@ async function predictLive(deps, symbol, interval) {
   const cached = modelFor(symbol, interval, mk);
   const snap = liveSnapshot(mk.closed, mk.htf, interval, cached);
 
+  // "Price now" is a live quote fetched at this exact moment (never cached). If the quote service fails,
+  // fall back to the latest candle close and say so, rather than silently showing an older number.
+  let price = mk.last.c, priceSource = "Latest candle close (live quote unavailable)", priceFetchedAt = Date.now(), priceWarning = null;
+  if (deps.getLivePrice) {
+    try {
+      const lp = await deps.getLivePrice(symbol);
+      price = lp.price; priceFetchedAt = lp.at;
+      priceSource = "Live quote" + (lp.exchange ? " (" + lp.exchange + ")" : " (Twelve Data)");
+      if (Math.abs(lp.price - mk.last.c) / mk.last.c > 0.02) {
+        priceWarning = "The live quote and the latest candle differ by more than 2%. Check /api/price-check before trusting this prediction.";
+      }
+    } catch (_) { priceWarning = "Live quote was unavailable, so the latest candle close is shown instead."; }
+  }
+
   const p0 = base.probUp(cached.model, snap.x);
   const up = p0 >= 0.5;
   const shrink = liveShrink(symbol, interval);
@@ -655,7 +669,7 @@ async function predictLive(deps, symbol, interval) {
   }]);
 
   return {
-    stale: false, up, p, p0, confidence: Math.max(p, 1 - p), price: mk.last.c, last: mk.last,
+    stale: false, up, p, p0, confidence: Math.max(p, 1 - p), price, priceSource, priceFetchedAt, priceWarning, last: mk.last,
     reasons: lines.concat(drivers), strategies, shrink, evalResult: cached.evalResult, trainSamples: cached.samples,
     trainedAt: new Date(cached.at).toISOString(), htfInterval: htfName || null, htfBias: snap.hb
   };
@@ -709,6 +723,9 @@ function registerLearner(app, deps) {
         confidencePct: +(r.confidence * 100).toFixed(1),
         grade,
         currentPrice: r.price,
+        priceSource: r.priceSource,
+        priceFetchedAt: new Date(r.priceFetchedAt).toISOString(),
+        priceWarning: r.priceWarning,
         askedAt: new Date(now).toISOString(),
         resolvesAt: new Date(resolvesAt).toISOString(),
         dataTimestamp: new Date(r.last.t).toISOString(),
