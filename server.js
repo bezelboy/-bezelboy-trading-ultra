@@ -6,6 +6,7 @@ const { analyze, backtest, research, DEFAULTS } = require("./engine");
 const { registerScan } = require("./scan");
 const { registerPredict } = require("./predict");
 const { registerLearner } = require("./learner");
+const { getCryptoCandles, getCryptoLivePrice, feedsReport, preferredFrom, order } = require("./crypto-feeds");
 
 const app = express();
 app.use(cors());
@@ -66,6 +67,9 @@ function num(v, def, lo, hi) {
 // exchange you compare against. Leave it unset to use Twelve Data's default feed.
 const CRYPTO_BASES = ["BTC", "ETH", "LTC", "XRP", "SOL", "DOGE", "ADA", "BNB", "DOT", "AVAX", "LINK", "MATIC"];
 function isCrypto(symbol) { return CRYPTO_BASES.includes(String(symbol).split("/")[0]); }
+// Crypto is read straight from the exchanges first (see crypto-feeds.js): Coinbase, then Bitstamp as backup,
+// then Kraken and Binance.US. Twelve Data below is only the last fallback (CRYPTO_EXCHANGE still applies to it).
+const PREFERRED_EXCHANGE = preferredFrom(process.env.CRYPTO_EXCHANGE);
 function exchangeParam(symbol) {
   const ex = process.env.CRYPTO_EXCHANGE;
   return ex && isCrypto(symbol) ? { exchange: ex } : {};
@@ -73,6 +77,12 @@ function exchangeParam(symbol) {
 
 // Latest price at THIS moment (never cached): used as the "price now" for every prediction.
 async function getLivePrice(symbol) {
+  if (isCrypto(symbol)) {
+    try {
+      const p = await getCryptoLivePrice({ symbol, preferred: PREFERRED_EXCHANGE });
+      if (p) return { price: p.price, at: Date.now(), exchange: p.source };
+    } catch (e) { console.warn("[crypto-feeds] live price error:", e.message); }
+  }
   const url = "https://api.twelvedata.com/price?" + new URLSearchParams({ symbol, apikey: API_KEY, dp: "8", ...exchangeParam(symbol) });
   const res = await fetch(url);
   const json = await res.json();
@@ -88,6 +98,15 @@ async function getCandles(symbol, interval, size = 200, ttlMs = 45e3) {
   const key = symbol + "|" + interval + "|" + size;
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < ttlMs) return hit.candles;
+
+  // Crypto: try the exchanges directly and fail over between them. Long backtest histories
+  // (size above 1000) still come from Twelve Data below.
+  if (isCrypto(symbol) && size <= 1000 && INTERVALS[interval]) {
+    try {
+      const direct = await getCryptoCandles({ symbol, interval, size, preferred: PREFERRED_EXCHANGE });
+      if (direct) { cache.set(key, { at: Date.now(), candles: direct }); return direct; }
+    } catch (e) { console.warn("[crypto-feeds] candles error:", e.message); }
+  }
 
   const url = "https://api.twelvedata.com/time_series?" + new URLSearchParams({
     symbol, interval, outputsize: String(size), timezone: "UTC", apikey: API_KEY, ...exchangeParam(symbol)
@@ -220,6 +239,7 @@ app.get("/api/signal", async (req, res) => {
 
     const payload = {
       symbol: sym.symbol, interval,
+      dataSource: candles.source || "Twelve Data",
       direction, tier,
       mode: direction === "NO TRADE" ? null : result.mode,
       score: result.score,
@@ -291,6 +311,28 @@ app.get("/api/price-check", async (req, res) => {
     res.json(out);
   } catch (err) {
     res.status(502).json({ error: err.message || "Price check error." });
+  }
+});
+
+// Shows every backup exchange side by side: latest candle, its age, live price, and whether it is being skipped.
+// Example: /api/feeds-check?symbol=BTC/USD&interval=5min
+app.get("/api/feeds-check", async (req, res) => {
+  try {
+    const sym = normalizeSymbol(req.query.symbol || "BTC/USD");
+    if (sym.error) return res.status(422).json({ error: sym.error });
+    if (!isCrypto(sym.symbol)) return res.status(422).json({ error: "Exchange fallback only applies to crypto pairs such as BTC/USD." });
+    const interval = normalizeInterval(req.query.interval || "5min");
+    if (!interval) return res.status(422).json({ error: "That timeframe is not supported yet." });
+    const sources = await feedsReport({ symbol: sym.symbol, interval, preferred: PREFERRED_EXCHANGE });
+    res.json({
+      symbol: sym.symbol, interval, checkedAt: new Date().toISOString(),
+      pinnedExchange: process.env.CRYPTO_EXCHANGE || null,
+      tryOrder: order(PREFERRED_EXCHANGE),
+      sources,
+      note: "The bot uses the first exchange in tryOrder whose candles are fresh, then falls back to Twelve Data. Exchange prices differ by a few dollars."
+    });
+  } catch (err) {
+    res.status(502).json({ error: err.message || "Feeds check error." });
   }
 });
 
