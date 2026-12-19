@@ -1,7 +1,7 @@
 "use strict";
 // crypto-feeds.js - reads crypto prices straight from exchanges and fails over when one stops working.
 //
-// Fixed order: Coinbase first, Bitstamp as the backup, then Kraken and Binance.US if both of those fail.
+// Fixed order: Bitstamp first, Coinbase as the backup, then Kraken and Binance.US if both of those fail.
 // Twelve Data stays the final fallback in server.js.
 // An exchange is skipped when it errors, times out, serves a stale latest candle, or its recent closes
 // are all identical (a frozen feed). A failed exchange is left alone for one minute.
@@ -172,7 +172,7 @@ function preferredFrom(value) {
   return null;
 }
 
-const ORDER = ["coinbase", "bitstamp", "kraken", "binanceus"];
+const ORDER = ["bitstamp", "coinbase", "kraken", "binanceus"];
 function order() { return ORDER.slice(); }
 
 function isDown(key, nowMs) { return (down.get(key) || 0) > nowMs; }

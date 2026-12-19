@@ -67,7 +67,7 @@ function num(v, def, lo, hi) {
 // exchange you compare against. Leave it unset to use Twelve Data's default feed.
 const CRYPTO_BASES = ["BTC", "ETH", "LTC", "XRP", "SOL", "DOGE", "ADA", "BNB", "DOT", "AVAX", "LINK", "MATIC"];
 function isCrypto(symbol) { return CRYPTO_BASES.includes(String(symbol).split("/")[0]); }
-// Crypto is read straight from the exchanges first (see crypto-feeds.js): Coinbase, then Bitstamp as backup,
+// Crypto is read straight from the exchanges first (see crypto-feeds.js): Bitstamp, then Coinbase as backup,
 // then Kraken and Binance.US. Twelve Data below is only the last fallback (CRYPTO_EXCHANGE still applies to it).
 const PREFERRED_EXCHANGE = preferredFrom(process.env.CRYPTO_EXCHANGE);
 function exchangeParam(symbol) {
