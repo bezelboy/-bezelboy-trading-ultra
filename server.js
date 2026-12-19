@@ -282,6 +282,10 @@ registerScan(app, { apiKey: API_KEY, getCandles, normalizeSymbol });
 // and adds /api/learning. Example: /api/learning?symbol=EUR/USD&interval=5min
 registerLearner(app, { apiKey: API_KEY, getCandles, getLivePrice, normalizeSymbol, normalizeInterval });
 
+// Market state button (see market-state-api.js): stability vs volatility, volume and live movement, with the reasons.
+// Example: /api/market-state?symbol=BTC/USD&interval=5min
+require("./market-state-api").registerMarketState(app, { apiKey: API_KEY, getCandles, getLivePrice, normalizeSymbol, normalizeInterval });
+
 // Predicts whether price will be ABOVE or BELOW the current price when the timeframe ends,
 // scores the model on unseen data, and keeps a live scoreboard (see predict.js). Example:
 //   /api/predict?symbol=EUR/USD&interval=5min
