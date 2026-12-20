@@ -131,6 +131,42 @@
   const pctOrNA = v => (v == null ? "n/a" : v + "%");
   const sgn = v => (v > 0 ? "+" : "") + v;
 
+  // Most likely reversal price + the levels this market has really turned at before (from /api/predict-reversal -> reversal.priceLevels).
+  function recentRows(rm, interval) {
+    if (!rm) return "";
+    if (!rm.available) return `<small>Counts on the market: ${esc(rm.reason)}</small>`;
+    const w = x => !x ? "n/a" : x.tooFew ? "too few candles in that window" : x.visits ? `${esc(x.turned)} of ${esc(x.visits)} = ${esc(x.turnedPct)}%` : "price did not come here";
+    return `<small><b>What really happened on the market (its own candles, not your predictions):</b></small><ul class="why">${rm.levels.map(z => `<li><b>${esc(z.price)}</b> (${esc(z.type)})<br>${esc(interval || "your timeframe")} candles · past hour: ${w(z.onYourTimeframe.pastHour)} · past 24 h: ${w(z.onYourTimeframe.past24Hours)}<br>1-minute candles · past hour: ${w(z.oneMinute.pastHour)} · past 24 h: ${w(z.oneMinute.past24Hours)}</li>`).join("")}</ul>`;
+  }
+  function endSection(e) {
+    if (!e) return "";
+    if (!e.available) return section("Expected price at the end", `<small>${esc(e.reason)}</small>`);
+    return section("Expected price at the end", `<div class="rv-num">${esc(e.expectedPrice)}</div><div class="meter-label">Likely range ${esc(Math.min(...e.range))} to ${esc(Math.max(...e.range))}</div><small>${esc(e.meaning)}</small>${e.learnedScale && e.learnedScale !== 1 ? `<small>Adjusted by ${esc(e.learnedScale)}x from what finished predictions on this market showed.</small>` : ""}${e.scoreboardCheck ? `<small><b>${esc(e.scoreboardCheck.state === "proven" ? "Proven" : e.scoreboardCheck.state === "notBeating" ? "Not beating a guess" : "Unproven")}:</b> ${esc(e.scoreboardCheck.text)}</small>` : ""}`);
+  }
+  function priceSection(pl, d_interval) {
+    if (!pl) return "";
+    if (!pl.available) return section("Reversal price", `<small>${esc(pl.reason || "Not available right now.")}</small>`);
+    const m = pl.mostLikelyReversalPrice;
+    const lvl = z => `<li><b>${esc(z.price)}</b> (${esc(z.type)}) · price came here ${esc(z.timesPriceCameHere)} times, turned ${esc(z.timesItTurned)} · ${esc(z.distancePct)}% away</li>`;
+    const f = pl.ifTheCallFails;
+    return section("Reversal price", `
+      ${m ? `<div class="rv-num">${esc(m.price)}</div>
+        <div class="meter-label">Most likely turning price${m.chanceItTurnsHerePct != null ? " · levels like this turned " + esc(m.chanceItTurnsHerePct) + "%" : ""}</div>
+        <small>${esc(m.meaning)} Chance price reaches it before this timeframe ends: about ${esc(m.chanceItReachesThisPct)}%.</small>
+        ${m.confirmations && m.confirmations.length ? `<small><b>Why this level ranks first:</b></small><ul class="why">${m.confirmations.map(c => `<li>${esc(c.text)}</li>`).join("")}</ul>` : ""}
+        ${m.insideTradingCost ? `<small>Warning: this level is closer than the spread and fees (about ${esc(pl.tradingCostPct)}%), so it is not worth trading on its own.</small>` : ""}` : `<small>${esc(pl.noLevelReason || "No level claimed.")}</small>`}
+      ${pl.howOftenLevelsReallyTurn && pl.howOftenLevelsReallyTurn.turnedPct != null ? `<small><b>Longer history:</b> levels like these turned price ${esc(pl.howOftenLevelsReallyTurn.turnedPct)}% of ${esc(pl.howOftenLevelsReallyTurn.laterVisits)} later visits on this market's candles.</small>` : ""}
+      ${recentRows(pl.recentMarket, d_interval)}
+      ${f ? `<small><b>If this call fails:</b> price has typically ended around ${esc(f.endsAround)} (middle half of cases between ${esc(f.middleHalfRange[0])} and ${esc(f.middleHalfRange[1])}).</small>` : ""}
+      ${pl.typicalTurningLevels && pl.typicalTurningLevels.length ? `<small><b>Where it typically turns, nearest first:</b></small><ul class="why">${pl.typicalTurningLevels.map(lvl).join("")}</ul>` : ""}
+      ${pl.nearestLevelAgainstTheCall ? `<small>Nearest level on the other side: ${esc(pl.nearestLevelAgainstTheCall.price)} (${esc(pl.nearestLevelAgainstTheCall.type)}, turned ${esc(pl.nearestLevelAgainstTheCall.timesItTurned)} of ${esc(pl.nearestLevelAgainstTheCall.timesPriceCameHere)} visits).</small>` : ""}
+      ${pl.session ? `<small>${esc(pl.session.note)} (this hour is at ${esc(pl.session.activityVsNormalPct)}% of normal activity)</small>` : ""}
+      ${pl.orderBook && !pl.orderBook.available ? `<small>Order book: ${esc(pl.orderBook.reason)}</small>` : ""}
+      ${pl.volumeInFeed === false ? `<small>Trading volume is not in this data feed, so volume at price is not used.</small>` : ""}
+      ${pl.learnedFromResults ? `<small>Learned from ${esc(pl.learnedFromResults.finishedMoves)} finished predictions here: end-price scale ${esc(pl.learnedFromResults.endPriceScale)}x, reach scale ${esc(pl.learnedFromResults.reachScale)}x.</small>` : ""}
+      <small>${esc(pl.note)}</small>`);
+  }
+
   function renderReversal(d) {
     const a = d.directionAccuracy || {}, r = d.reversal || {};
     const acc = [];
@@ -155,6 +191,8 @@
           <ul class="why">${factors}</ul>
           <small>${esc(learn)}</small>
           <small>${esc(r.meaning || "")}</small>`)}
+        ${endSection(r.priceLevels && r.priceLevels.expectedEnd)}
+        ${priceSection(r.priceLevels, d.interval)}
         ${reasons ? section("Why this direction", `<ul class="why">${reasons}</ul>`) : ""}
       </div>
       <p class="note">${d.logged ? "Logged to the live scoreboard." : "Already logged a moment ago."} The direction was decided first and the reversal chance cannot change it. Not a guarantee. Paper-test first.</p>`;

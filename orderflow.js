@@ -103,6 +103,36 @@ async function read(symbol, ivMs, opts = {}) {
   return { available: false, reason: "No exchange returned a usable order book and trades right now (" + errors.join("; ") + "). Nothing is shown rather than a guess." };
 }
 // How the reading lines up with a call: +1 = fully with it, -1 = fully against it.
+
+// How much is resting in the real order book at specific price levels, compared with the usual amount at that distance.
+// levels: [{ price, type: "resistance"|"support" }]. Crypto only. Says "unavailable" rather than guessing.
+async function depthAt(symbol, levels, price, opts = {}) {
+  const fetchImpl = opts.fetchImpl || fetch, now = opts.now || Date.now();
+  const base = baseOf(symbol);
+  if (!base) return { available: false, reason: "Order books exist only for crypto pairs." };
+  const get = url => getJson(url, fetchImpl), errors = [];
+  const names = ORDER.filter(n => (down.get(n) || 0) <= now);
+  for (const name of (names.length ? names : ORDER)) {
+    try {
+      const raw = await SRC[name](base, get);
+      const bids = raw.bids.filter(r => r[0] > 0 && r[1] > 0), asks = raw.asks.filter(r => r[0] > 0 && r[1] > 0);
+      if (!bids.length || !asks.length) throw new Error("empty book");
+      const w = Math.max(price * 0.0005, 1e-9), reachUp = Math.max(...asks.map(r => r[0])), reachDown = Math.min(...bids.map(r => r[0]));
+      const out = levels.map(L => {
+        const res = L.type === "resistance", side = res ? asks : bids;
+        if (res ? L.price > reachUp : L.price < reachDown) return { price: L.price, ratio: null, note: "Level is beyond the part of the book the exchange returned." };
+        const at = side.filter(r => Math.abs(r[0] - L.price) <= w).reduce((a, r) => a + r[1], 0);
+        const win = side.filter(r => Math.abs(r[0] - price) <= price * 0.01).reduce((a, r) => a + r[1], 0);
+        const typical = win / Math.max(1, (price * 0.01) / (2 * w));
+        const ratio = typical > 0 ? at / typical : null;
+        return { price: L.price, resting: +at.toFixed(4), typicalSameWidth: +typical.toFixed(4), ratio: ratio == null ? null : +ratio.toFixed(2) };
+      });
+      return { available: true, source: LABEL[name], levels: out, readAt: new Date(now).toISOString() };
+    } catch (e) { down.set(name, now + COOLDOWN); errors.push(LABEL[name] + ": " + e.message); }
+  }
+  return { available: false, reason: "No exchange returned a usable order book (" + errors.join("; ") + ")." };
+}
+
 function describe(r, up) {
   if (!r || !r.available) return { f: 0, trim: 1, lines: r && r.reason ? ["Order flow: " + r.reason] : [] };
   const dir = up ? 1 : -1, align = r.signal * dir;
@@ -116,4 +146,4 @@ function describe(r, up) {
     lines: [`Order flow (${r.source}): ${parts.join("; ")}. That is ${align > 0.15 ? "WITH" : align < -0.15 ? "AGAINST" : "roughly neutral to"} the call.${trim < 1 ? " Confidence is trimmed " + Math.round((1 - trim) * 100) + "%." : ""}`]
   };
 }
-module.exports = { read, describe, metrics, combine, baseOf };
+module.exports = { read, describe, metrics, combine, baseOf, depthAt };

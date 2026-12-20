@@ -53,6 +53,8 @@ const gbmLib = require("./gbm");
 const calibration = require("./calibration");
 const upgrades = require("./upgrades");
 const outcomes = require("./outcomes");
+const revprice = require("./reversal-price");
+const orderflow = require("./orderflow");
 const ab = require("./ab");
 
 const IV_MS = { "1min": 60e3, "5min": 300e3, "15min": 900e3, "30min": 1800e3, "45min": 2700e3, "1h": 3600e3, "4h": 14400e3 };
@@ -556,6 +558,7 @@ async function resolveDue(deps, force) {
       if (ex.o === p.price) p.outcome = "DRAW";
       else p.outcome = (p.direction === "UP") === (ex.o > p.price) ? "WIN" : "LOSS";
       if (flags.on("COSTAWARE")) outcomes.annotate(p); // move in the called direction minus spread and fees
+      try { revprice.check(p, c); } catch (_) {} // did price reach the named reversal price?
     }
   }
   memory.learnResolved(log); // every right and wrong call teaches the permanent memory
@@ -744,6 +747,29 @@ async function predictLive(deps, symbol, interval) {
   const rev = upgrades.extendReversal(blend.reversal(ms, {
     up, confidence: Math.max(pModel, 1 - pModel), votes: snap.found.map(f => f.v), htf: snap.hb
   }, memory.reversalParams()), ex, up);
+  // Where this market most likely turns back: from the same fresh candles, after the direction is decided. Never throws.
+  let rp = null;
+  if (flags.on("REVERSALPRICE")) {
+    const lrn = revprice.learnFrom(log, symbol, interval);
+    try { rp = revprice.compute({ candles: mk.closed, price, up, symbol, htf: mk.htf, htfName: HTF[interval], learn: lrn }); } catch (e) { rp = { available: false, reason: "Could not be worked out: " + e.message }; }
+    if (rp && rp.available) {
+      // Order book at the candidate levels (crypto), exact counts on the market's candles, expected end price. Never throws.
+      try {
+        if (rp.candidates && rp.candidates.length) {
+          const d = await orderflow.depthAt(symbol, rp.candidates.slice(0, 4).map(c => ({ price: c.price, type: c.type })), price);
+          revprice.rerank(rp, d);
+        }
+      } catch (_) {}
+      let c1 = null;
+      try { c1 = await deps.getCandles(symbol, "1min", 1500, 30e3); } catch (_) {}
+      try { rp.recentMarket = revprice.recent({ tf: mk.closed, c1, rp }); } catch (_) { rp.recentMarket = { available: false, reason: "Could not be counted right now." }; }
+      try {
+        rp.expectedEnd = revprice.endPrice({ candles: mk.closed, price, up, conf: confidence, scale: lrn.moveScale });
+        rp.expectedEnd.scoreboardCheck = revprice.verdictFor(log, symbol, interval);
+      } catch (_) { rp.expectedEnd = { available: false, reason: "Could not be worked out right now." }; }
+    }
+    if (rev.info) rev.info.priceLevels = rp;
+  }
 
   // Plain-language reasons: active strategy readings first, then the strongest model drivers.
   const active = snap.found.map((f, e) => ({ name: EXPERTS[e], v: f.v, why: f.why })).filter(f => f.v);
@@ -787,7 +813,7 @@ async function predictLive(deps, symbol, interval) {
     stale: false, up, p, p0, zBase: main.zShrunk, confidence, confRaw: main.confRaw, price, priceSource, priceFetchedAt, priceWarning, last: mk.last,
     reasons: lines.concat(drivers, mixed.lines, main.tr.lines, upLines), strategies, shrink, evalResult: ev, trainSamples: cached.samples,
     trainedAt: new Date(cached.at).toISOString(), htfInterval: htfName || null, htfBias: snap.hb,
-    marketState: mixed.info, msLog: mixed.log, learnedDir: main.learnedDir, rev,
+    marketState: mixed.info, msLog: mixed.log, learnedDir: main.learnedDir, rev, rp,
     ab: abMap, exLog: upgrades.compactExtras(ex), calLog: main.calInfo ? { raw: +main.calInfo.raw.toFixed(4), to: +main.calInfo.c.toFixed(4) } : null, upgradesInfo
   };
 }
@@ -812,7 +838,13 @@ function recordPrediction(r, symbol, interval, now, direction, grade) {
       ms: r.msLog,
       rv: r.rev.log,                        // the reversal chance and its inputs, so it can be checked and re-learned
       ab: r.ab,                             // the same prediction recomputed with each upgrade switched off (see ab.js)
-      ex: r.exLog, cal: r.calLog
+      ex: r.exLog, cal: r.calLog,
+      pe: r.rp && r.rp.expectedEnd && r.rp.expectedEnd.available ? { price: r.rp.expectedEnd.expectedPrice, movePct: +((r.up ? 1 : -1) * r.rp.expectedEnd.expectedMovePct).toFixed(5), lo: Math.min(...r.rp.expectedEnd.range), hi: Math.max(...r.rp.expectedEnd.range) } : null,
+      rp: r.rp && r.rp.mostLikelyReversalPrice ? {      // the named reversal price, so the scoreboard can check it later
+        price: r.rp.mostLikelyReversalPrice.price, lo: r.rp.mostLikelyReversalPrice.zone[0], hi: r.rp.mostLikelyReversalPrice.zone[1],
+        reachPct: r.rp.mostLikelyReversalPrice.chanceItReachesThisPct, ratePct: r.rp.mostLikelyReversalPrice.chanceItTurnsHerePct,
+        fail: r.rp.ifTheCallFails ? r.rp.ifTheCallFails.middleHalfRange : null
+      } : null
     });
     saveLog();
   }
@@ -968,6 +1000,7 @@ function registerLearner(app, deps) {
         learnedMemory: memory.status(),
         costAware: outcomes.summary(log),
         abTest: ab.report(log),
+        reversalPrice: revprice.summary(log),
         note: "Hit rate needs at least ~100 resolved predictions before it means much. Predictions are kept on the server's disk (or in Upstash if you set it up), and free hosts can wipe the disk on restart."
       });
     } catch (err) {
