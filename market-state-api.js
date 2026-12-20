@@ -3,18 +3,25 @@
 //
 // GET /api/market-state?symbol=BTC/USD&interval=5min
 // Answers three questions from real data at the moment you press the button, each with a plain-language "why":
-//   1. STABILITY vs VOLATILITY: a 0-100 meter, compared with this market's own recent history.
+//   1. STABILITY vs VOLATILITY: a 0-100 meter, compared with this market's own history (up to 1000 candles), including
+//      a WHIPSAW score (how often and how fast price flips direction).
 //   2. VOLUME: how much is trading right now versus normal (real exchange volume; never invented).
-//   3. MOVEMENT: how price is moving at this exact moment (speed, direction, smooth or choppy).
+//   3. MOVEMENT: how price is moving at this exact moment (speed, direction, smooth or choppy), using a live price
+//      fetched at that moment.
 // It describes the KIND of market, not which way price will go.
 //
+// Real data only: nothing is saved between taps, nothing is made up. If something cannot be measured it says so and
+// shows no placeholder number or meter. The meter label comes only from the measured number (no forced label).
+//
 // Data order is the bot's own: for crypto, Bitstamp, then Coinbase, then Kraken, then Binance.US (the order()
-// exported by crypto-feeds.js), then Twelve Data; the live price comes from the bot's own getLivePrice.
+// exported by crypto-feeds.js), then Twelve Data; the live price comes from the bot's own getLivePrice, fetched fresh.
 //
 // Install (server.js, after the registerLearner line):
 //   require("./market-state-api").registerMarketState(app, { apiKey: API_KEY, getCandles, getLivePrice, normalizeSymbol, normalizeInterval });
 
 const IV_MS = { "1min": 60e3, "5min": 300e3, "15min": 900e3, "30min": 1800e3, "45min": 2700e3, "1h": 3600e3, "4h": 14400e3 };
+const HIST = 1000;      // how many candles of this market's own history everything is compared with
+const WHIP_W = 12;      // whipsaw window: the last 12 candle-to-candle moves
 
 // ---------- indicator series (same code as learner.js) ----------
 function trueRange(cs, i) {
@@ -71,13 +78,32 @@ function bwS(c, p = 20) { // Bollinger bandwidth relative to price: low = squeez
   return out;
 }
 
+// Whipsaw at candle i: how OFTEN price flips direction (share of moves that reverse the move before) times how FAST
+// it moves (average size of a move). A calm, steady drift scores low; fast zig-zags score high.
+function whipsawAt(c, i, W = WHIP_W) {
+  let flips = 0, steps = 0, prev = 0, mv = 0;
+  for (let j = i - W + 1; j <= i; j++) {
+    const d = c[j] - c[j - 1], s = Math.sign(d);
+    mv += Math.abs(d) / c[j - 1];
+    if (s !== 0) {
+      if (prev !== 0) { steps++; if (s !== prev) flips++; }
+      prev = s;
+    }
+  }
+  const rate = steps ? flips / steps : 0, avgMove = mv / W;
+  return { raw: rate * avgMove, flips, steps, rate, avgMove };
+}
+
 // ---------- market state meter: stable (0) <-> volatile (100), measured from real candles ----------
+// The label comes ONLY from the measured number. There is no minimum or forced label.
 const MS_BANDS = [
   { max: 20, label: "Very stable" }, { max: 40, label: "Stable" }, { max: 60, label: "Active" },
   { max: 80, label: "Volatile" }, { max: 101, label: "Extreme" }
 ];
 const clamp01 = v => Math.max(0, Math.min(1, v));
 const pctRank = (arr, x) => (arr.length ? (arr.filter(v => v <= x).length / arr.length) * 100 : 50);
+// Mid-rank: ties count half, so a market with lots of identical values does not read 100 by accident.
+const pctRankMid = (arr, x) => (arr.length ? ((arr.filter(v => v < x).length + 0.5 * arr.filter(v => v === x).length) / arr.length) * 100 : 50);
 const mean = a => a.reduce((s, v) => s + v, 0) / (a.length || 1);
 
 function marketState(all, interval, now) {
@@ -91,12 +117,13 @@ function marketState(all, interval, now) {
   const n = cs.length - 1;
   const ctx = { atr: atrS(cs), adx: adxS(cs), bw: bwS(cs.map(c => c.c)) };
   const range = c => c.h - c.l;
+  if (ctx.atr[n] == null) return { ok: false, error: "Not enough candles to measure the market state yet." };
 
   // 1) Size: how big are candles now compared with this market's own recent history?
   const atrPctSeries = [];
   for (let i = 60; i <= n; i++) if (ctx.atr[i] != null) atrPctSeries.push(ctx.atr[i] / cs[i].c);
   const atrPctNow = ctx.atr[n] / cs[n].c;
-  const level = pctRank(atrPctSeries.slice(-800), atrPctNow);
+  const level = pctRank(atrPctSeries.slice(-HIST), atrPctNow);
 
   // 2) Direction of change: are candles getting bigger or smaller right now?
   const r5 = mean(cs.slice(-5).map(range)), r50 = mean(cs.slice(-50).map(range));
@@ -106,7 +133,7 @@ function marketState(all, interval, now) {
   // 3) Bollinger bandwidth: wide bands = price has been spread out, narrow = squeezed.
   const bwSeries = ctx.bw.slice(40).filter(v => v != null);
   const bwNow = ctx.bw[n];
-  const bandwidth = bwNow == null ? 50 : pctRank(bwSeries.slice(-800), bwNow);
+  const bandwidth = bwNow == null ? 50 : pctRank(bwSeries.slice(-HIST), bwNow);
 
   // 4) Shock: the biggest candle of the last 10 (including the forming one) vs the typical candle.
   const sortedR = cs.slice(-100).map(range).sort((a, b) => a - b);
@@ -115,7 +142,14 @@ function marketState(all, interval, now) {
   const spikeRatio = medR > 0 ? bigNow / medR : 1;
   const spike = clamp01((spikeRatio - 1.5) / 2.5) * 100;
 
-  const meter = Math.round(0.4 * level + 0.25 * expansion + 0.2 * bandwidth + 0.15 * spike);
+  // 5) Whipsaw: how often and how fast price flips direction, compared with this market's own history.
+  const closes = cs.map(c => c.c);
+  const wsNow = whipsawAt(closes, n);
+  const wsSeries = [];
+  for (let i = WHIP_W; i <= n; i++) wsSeries.push(whipsawAt(closes, i).raw);
+  const whipsaw = pctRankMid(wsSeries.slice(-HIST), wsNow.raw);
+
+  const meter = Math.round(0.35 * level + 0.2 * expansion + 0.15 * bandwidth + 0.15 * spike + 0.15 * whipsaw);
   const band = MS_BANDS.find(b => meter < b.max);
   const ax = ctx.adx[n];
   const regime = ax == null ? "unknown" : ax >= 25 ? "trending" : ax <= 20 ? "ranging" : "mixed";
@@ -124,13 +158,15 @@ function marketState(all, interval, now) {
 
   return {
     ok: true, meter, label: band.label, volatilityTrend: volTrend, direction: regime, adx: ax == null ? null : f1(ax),
+    whipsaw: { score: Math.round(whipsaw), flips: wsNow.flips, moves: wsNow.steps, flipRatePct: Math.round(wsNow.rate * 100) },
     summary: `${band.label}, ${volTrend}. Price is ${regime === "mixed" ? "in a mixed (neither clearly trending nor ranging) phase" : regime}${ax == null ? "" : " (ADX " + Math.round(ax) + ")"}.`,
     bands: MS_BANDS.map((b, i) => ({ label: b.label, from: i ? MS_BANDS[i - 1].max : 0, to: Math.min(100, b.max) })),
     components: [
-      { name: "Candle size vs history", score: Math.round(level), detail: `Average candle range is ${+(atrPctNow * 100).toPrecision(2)}% of price, at or above ${Math.round(level)}% of the last ${Math.min(800, atrPctSeries.length)} candles.` },
+      { name: "Candle size vs history", score: Math.round(level), detail: `Average candle range is ${+(atrPctNow * 100).toPrecision(2)}% of price, at or above ${Math.round(level)}% of the last ${Math.min(HIST, atrPctSeries.length)} candles.` },
       { name: "Getting bigger or smaller", score: Math.round(expansion), detail: `Last 5 candles are ${f1(ratio)}x the size of the last 50.` },
-      { name: "Price spread (Bollinger bandwidth)", score: Math.round(bandwidth), detail: `Bands are at or wider than ${Math.round(bandwidth)}% of recent history.` },
-      { name: "Sudden shocks", score: Math.round(spike), detail: `The biggest of the last 10 candles is ${f1(spikeRatio)}x the typical candle.` }
+      { name: "Price spread (Bollinger bandwidth)", score: Math.round(bandwidth), detail: `Bands are at or wider than ${Math.round(bandwidth)}% of the last ${Math.min(HIST, bwSeries.length)} candles.` },
+      { name: "Sudden shocks", score: Math.round(spike), detail: `The biggest of the last 10 candles is ${f1(spikeRatio)}x the typical candle.` },
+      { name: "Whipsaw (how often and how fast price flips)", score: Math.round(whipsaw), detail: `${wsNow.flips} direction flips in the last ${wsNow.steps} price moves (${Math.round(wsNow.rate * 100)}% flip rate), moving ${+(wsNow.avgMove * 100).toPrecision(2)}% per candle on average. That is at or above ${Math.round(whipsaw)}% of the last ${Math.min(HIST, wsSeries.length)} windows.` }
     ],
     typicalMove: { perCandle: +ctx.atr[n].toFixed(6), perCandlePct: +(atrPctNow * 100).toFixed(4) },
     candlesUsed: cs.length, from: new Date(cs[0].t).toISOString(), to: new Date(cs[n].t).toISOString(),
@@ -138,8 +174,6 @@ function marketState(all, interval, now) {
     note: "This describes the KIND of market (quiet vs fast), not which way price will go. It is measured only from real candles and compared with this market's own recent history, so 'stable' means quiet for THIS market (BTC is always livelier than EUR/USD)."
   };
 }
-
-
 
 // ---------- real-data loading, using the bot's own exchange order ----------
 const { order } = require("./crypto-feeds");
@@ -191,9 +225,21 @@ const FETCH = {
     const direct = { "1min": 60, "5min": 300, "15min": 900, "1h": 3600 }, derived = { "30min": { g: 900, r: 2 }, "4h": { g: 3600, r: 4 } };
     const gran = direct[iv] || (derived[iv] && derived[iv].g), ratio = direct[iv] ? 1 : derived[iv] && derived[iv].r;
     if (!gran) throw new Skip();
-    const data = await getJson("https://api.exchange.coinbase.com/products/" + base + "-USD/candles?granularity=" + gran);
-    if (!Array.isArray(data)) throw new Error((data && data.message) || "bad response");
-    let c = cleanRows(data.map(r => ({ t: r[0] * 1000, o: +r[3], h: +r[2], l: +r[1], c: +r[4], v: +r[5] })));
+    // Coinbase returns at most 300 candles per request, so page backwards to reach a longer history (up to 4 pages).
+    let rows = [], end = null;
+    for (let page = 0; page < 4; page++) {
+      let url = "https://api.exchange.coinbase.com/products/" + base + "-USD/candles?granularity=" + gran;
+      if (end !== null) url += "&start=" + new Date(end - 300 * gran * 1000).toISOString() + "&end=" + new Date(end).toISOString();
+      const data = await getJson(url);
+      if (!Array.isArray(data)) throw new Error((data && data.message) || "bad response");
+      if (!data.length) break;
+      const got = data.map(r => ({ t: r[0] * 1000, o: +r[3], h: +r[2], l: +r[1], c: +r[4], v: +r[5] }));
+      rows = rows.concat(got);
+      const oldest = Math.min(...got.map(g => g.t));
+      if (end !== null && oldest >= end) break;
+      end = oldest;
+    }
+    let c = cleanRows(rows);
     if (ratio > 1) c = resampleV(c, gran * ratio * 1000, ratio);
     return c;
   },
@@ -230,7 +276,7 @@ async function exchangeCandles(base, interval, now, minCandles = 120) {
       if (now - last.t > 2 * ms) throw new Error("latest candle is " + Math.round((now - last.t) / 60e3) + " min old");
       const tail = c.slice(-8);
       if (tail.length >= 8 && tail.every(x => x.c === tail[0].c)) throw new Error("price looks frozen");
-      return { candles: c.slice(-300), source: LABEL[name] };
+      return { candles: c.slice(-HIST), source: LABEL[name] };
     } catch (e) { if (!(e instanceof Skip)) down.set(name, now + 60e3); }
   }
   return null;
@@ -251,9 +297,9 @@ async function loadCandles(deps, symbol, interval, now) {
     if (ex) return { all: ex.candles, source: ex.source, volumeFeed: true };
   }
   if (cb || !isForexLike(symbol)) {
-    try { const c = await tdCandles(deps, symbol, interval, 1000, Boolean(cb)); if (c.length >= 2) return { all: c, source: "Twelve Data", volumeFeed: true }; } catch (_) {}
+    try { const c = await tdCandles(deps, symbol, interval, HIST, Boolean(cb)); if (c.length >= 2) return { all: c, source: "Twelve Data", volumeFeed: true }; } catch (_) {}
   }
-  const all = await deps.getCandles(symbol, interval, 1000, 20e3);
+  const all = await deps.getCandles(symbol, interval, HIST, 20e3);
   return { all, source: (all && all.source) || "Twelve Data", volumeFeed: false };
 }
 
@@ -280,7 +326,7 @@ function volumeState(all, interval, now, symbol, volumeFeed) {
   if (!volumeFeed) return { available: false, reason: "No volume came back from the exchanges or the data provider right now. Nothing is shown rather than a guess." };
   const ivMs = IV_MS[interval], last = all[all.length - 1], forming = now < last.t + ivMs;
   const closed = forming ? all.slice(0, -1) : all;
-  const hist = closed.slice(-200).map(c => c.v);
+  const hist = closed.slice(-HIST).map(c => c.v);
   if (hist.filter(v => v > 0).length < 60) return { available: false, reason: "The feed reports no (or almost no) volume for this market." };
   const lastC = closed[closed.length - 1], sorted = hist.slice().sort((a, b) => a - b), typical = sorted[Math.floor(sorted.length / 2)];
   const percentile = Math.round(pctRank(hist, lastC.v));
@@ -309,7 +355,9 @@ function volumeState(all, interval, now, symbol, volumeFeed) {
 }
 
 // ---------- how the market is moving right now ----------
-function movementState(m1, livePrice, priceSource, now) {
+// Needs a live price fetched at this moment. If none could be fetched it says so; it never passes off an old price as live.
+function movementState(m1, livePrice, priceSource, priceAt, now) {
+  if (livePrice == null) return { available: false, reason: "No live price could be fetched from any exchange or the data provider at this moment, so the movement is not shown. An old price would not be passed off as live." };
   const closed = m1.filter(c => c.t + 60e3 <= now);
   if (closed.length < 40) return { available: false, reason: "Not enough recent 1-minute candles to measure the movement." };
   const priceAgo = mins => {
@@ -321,7 +369,7 @@ function movementState(m1, livePrice, priceSource, now) {
     }
     return best && best.d <= 90e3 ? best.c : null;
   };
-  const px = livePrice != null ? livePrice : m1[m1.length - 1].c;
+  const px = livePrice;
   const chg = mins => { const p = priceAgo(mins); return p ? +(((px - p) / p) * 100).toFixed(4) : null; };
   const m1c = chg(1), m5 = chg(5), m15 = chg(15);
   const cl = closed.slice(-180).map(c => c.c), moves = [];
@@ -336,11 +384,12 @@ function movementState(m1, livePrice, priceSource, now) {
   const pace = speed == null ? null : speed > 1.5 ? "faster than usual" : speed < 0.6 ? "slower than usual" : "at a normal pace";
   const shape = eff >= 0.5 ? "smooth and one-directional" : eff <= 0.25 ? "choppy, going back and forth" : "somewhat mixed";
   const pctTxt = v => (v == null ? "n/a" : (v > 0 ? "+" : "") + v + "%");
-  const why = [`Price right now is ${fmtNum(px)} (${priceSource}). Over the last 1 / 5 / 15 minutes it changed ${pctTxt(m1c)} / ${pctTxt(m5)} / ${pctTxt(m15)}.`];
+  const at = priceAt ? new Date(priceAt).toISOString() : new Date(now).toISOString();
+  const why = [`Live price right now is ${fmtNum(px)}, fetched from ${priceSource} at ${at.slice(11, 19)} UTC. Over the last 1 / 5 / 15 minutes it changed ${pctTxt(m1c)} / ${pctTxt(m5)} / ${pctTxt(m15)}.`];
   if (speed != null) why.push(`A typical 5-minute move on this market lately is ${+typical5.toFixed(4)}%, so the last 5 minutes were ${+speed.toFixed(2)}x that: ${dir}, ${pace}.`);
   why.push(`Over the last 15 minutes the path was ${shape} (a straight line scores 1, pure back-and-forth near 0; this scored ${+eff.toFixed(2)}).`);
   return {
-    available: true, price: px, priceSource, direction: dir, pace, shape,
+    available: true, price: px, priceSource, priceFetchedAt: at, direction: dir, pace, shape,
     changePct: { last1m: m1c, last5m: m5, last15m: m15 }, typical5mMovePct: +typical5.toFixed(4), speedVsTypical: speed == null ? null : +speed.toFixed(2), smoothness: +eff.toFixed(2),
     why
   };
@@ -357,6 +406,7 @@ function overallWhy(ms, vol, mv) {
     else if (calm && thin) out.push("Small candles and light trading: a quiet market right now.");
     else out.push(`Candle size is ${ms.label.toLowerCase()} and trading volume is ${vol.label.toLowerCase()}, each measured against this market's own recent history.`);
   }
+  if (ms.whipsaw) out.push(`Whipsaw is ${ms.whipsaw.score}/100: ${ms.whipsaw.flips} direction flips in the last ${ms.whipsaw.moves} price moves, compared with this market's own history.`);
   if (mv && mv.available) out.push(`Right now price is ${mv.direction}${mv.pace ? ", " + mv.pace : ""}, ${mv.shape}.`);
   out.push("This describes the kind of market you are in. It does not say which way price will go.");
   return out;
@@ -373,7 +423,8 @@ function registerMarketState(app, deps) {
       if (!interval) return res.status(422).json({ error: "That timeframe is not supported yet." });
       const now = Date.now();
 
-      // Everything is fetched at this moment: the chosen timeframe, 1-minute candles, and the live price.
+      // Everything is fetched at this moment, nothing is reused from an earlier tap: the chosen timeframe,
+      // 1-minute candles, and a fresh live price from the bot's own exchange order.
       const [main, fine, live] = await Promise.all([
         loadCandles(deps, symbol, interval, now),
         interval === "1min" ? Promise.resolve(null) : loadCandles(deps, symbol, "1min", now).catch(() => null),
@@ -387,15 +438,17 @@ function registerMarketState(app, deps) {
 
       const m1 = interval === "1min" ? main : fine;
       const volume = volumeState(all, interval, now, symbol, main.volumeFeed);
-      const livePrice = live && Number.isFinite(live.price) ? live.price : null;
-      const priceSource = livePrice != null ? "live quote" + (live.exchange ? " from " + live.exchange : "") : "latest 1-minute candle close (live quote unavailable)";
-      const movement = m1 && Array.isArray(m1.all) ? movementState(m1.all, livePrice, priceSource, now) : { available: false, reason: "1-minute candles were not available, so the live movement could not be measured." };
+      const livePrice = live && Number.isFinite(live.price) && live.price > 0 ? live.price : null;
+      const priceSource = livePrice != null ? (live.exchange || "Twelve Data") : null;
+      const movement = m1 && Array.isArray(m1.all)
+        ? movementState(m1.all, livePrice, priceSource, live && live.at, now)
+        : { available: false, reason: "1-minute candles were not available, so the live movement could not be measured." };
 
       res.status(200).json({
         symbol, interval, checkedAt: new Date(now).toISOString(), ...out,
         stabilityWhy: explainMeter(out), volume, movement,
         overallWhy: overallWhy(out, volume, movement),
-        dataSources: { candles: main.source, volume: volume.available ? main.source : null, oneMinuteCandles: m1 ? m1.source : null, livePrice: livePrice != null ? (live.exchange || "Twelve Data") : null }
+        dataSources: { candles: main.source, volume: volume.available ? main.source : null, oneMinuteCandles: m1 ? m1.source : null, livePrice: priceSource }
       });
     } catch (err) {
       res.status(502).json({ error: err && err.message ? err.message : "Market state error." });

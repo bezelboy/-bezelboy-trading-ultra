@@ -2,7 +2,7 @@
 //
 // Answers one question: "Will the price be ABOVE or BELOW the current price when the timeframe ends?"
 //
-// What it does (all from real Twelve Data candles, nothing generated):
+// What it does (all from real Twelve Data / exchange candles, nothing generated):
 //  1. Reads the market the way a discretionary trader does, with coded detectors for:
 //     liquidity sweeps, break of structure / change of character, fair value gaps, order blocks,
 //     RSI divergence, candlestick patterns, trend continuation and mean-reversion extremes,
@@ -15,11 +15,20 @@
 //  4. Logs every prediction, checks it against the real price when the time is up, and learns from the
 //     misses: if live results are worse than the model's confidence, it automatically shrinks its
 //     confidence until the live record catches up.
-//  5. Market state (see market-blend.js): before answering, it also reads the stable/volatile meter, volume
-//     and live movement, and combines them with everything above. Nothing above is removed or replaced.
+//  5. Permanent learned memory (see learned-memory.js): learns from EVERY finished prediction, right or wrong,
+//     forever: a bias correction and strategy reliability per pair and timeframe, and the weights behind the
+//     reversal chance. It starts identical to the plain model and phases in as real results arrive.
+//  6. Market state (see market-blend.js): before answering it reads the stable/volatile meter (with whipsaw),
+//     volume and live movement. That reading only TRIMS the displayed confidence and feeds the REVERSAL CHANCE.
+//     It never changes the UP/DOWN call. The direction is decided first, from the model alone.
+//
+// Buttons:
+//   /api/predict           "Predict price direction": the direction call (unchanged behaviour).
+//   /api/predict-reversal  "Predict direction + reversal chance": runs the SAME direction call first, then adds the
+//                          direction's accuracy and the chance the price ends on the other side of the entry price.
 //
 // Install: in server.js, call registerLearner(...) BEFORE registerPredict(...). It takes over
-// /api/predict and /api/predictions with the same response fields, and adds /api/learning.
+// /api/predict and /api/predictions with the same response fields, and adds /api/predict-reversal and /api/learning.
 //
 // A short-term direction call is close to a coin flip on most markets. If no edge is shown on unseen
 // data, this file says so instead of pretending.
@@ -28,6 +37,7 @@ const fs = require("fs");
 const path = require("path");
 const base = require("./predict");
 const blend = require("./market-blend");
+const memory = require("./learned-memory");
 
 const IV_MS = { "1min": 60e3, "5min": 300e3, "15min": 900e3, "30min": 1800e3, "45min": 2700e3, "1h": 3600e3, "4h": 14400e3 };
 // Top-down: the higher timeframe that sets the bias for each trading timeframe.
@@ -44,6 +54,7 @@ const STAT_NAMES = EXPERTS.concat(["Higher-timeframe bias"]);
 const FEATURE_NAMES = base.FEATURE_NAMES.concat(EXPERTS, ["Higher-timeframe bias", "Hour-of-day bias"]);
 
 const fmt = v => +Number(v).toPrecision(6);
+const sigm = z => 1 / (1 + Math.exp(-z));
 const NONE = { v: 0, why: "" };
 
 // ---------- indicator series ----------
@@ -508,7 +519,10 @@ async function resolveDue(deps, force) {
   if (!force && now - lastResolveAt < 30e3) return;
   lastResolveAt = now;
   const due = log.filter(p => !p.outcome && now >= p.resolvesAt + 120e3);
-  if (!due.length) return;
+  if (!due.length) {
+    if (memory.learnResolved(log)) saveLog(); // learn from anything finished that the memory has not seen yet
+    return;
+  }
   for (const symbol of [...new Set(due.map(p => p.symbol))]) {
     let c;
     try { c = await deps.getCandles(symbol, "1min", 5000, 120e3); } catch (_) { continue; }
@@ -522,6 +536,7 @@ async function resolveDue(deps, force) {
       else p.outcome = (p.direction === "UP") === (ex.o > p.price) ? "WIN" : "LOSS";
     }
   }
+  memory.learnResolved(log); // every right and wrong call teaches the permanent memory
   saveLog();
 }
 
@@ -629,7 +644,8 @@ function liveSnapshot(closed, htf, interval, cached) {
 async function predictLive(deps, symbol, interval) {
   const mk = await loadMarket(deps, symbol, interval);
   if (mk.stale) return { stale: true, dataTimestamp: new Date(mk.last.t).toISOString() };
-  // Market state (stable/volatile meter, volume, live movement): read while the model below loads. Never throws.
+  // Market state (stable/volatile meter with whipsaw, volume, live movement): read fresh, in parallel while the model
+  // below loads. It is only used AFTER the direction is decided. Never throws.
   const msPromise = blend.fetchSafe(symbol, interval);
   const cached = modelFor(symbol, interval, mk);
   const snap = liveSnapshot(mk.closed, mk.htf, interval, cached);
@@ -648,13 +664,25 @@ async function predictLive(deps, symbol, interval) {
     } catch (_) { priceWarning = "Live quote was unavailable, so the latest candle close is shown instead."; }
   }
 
-  const p0 = base.probUp(cached.model, snap.x);
+  // ---- 1) DIRECTION FIRST, from the model alone (plus what learned-memory.js has learned from real results) ----
+  const p0 = Math.min(1 - 1e-6, Math.max(1e-6, base.probUp(cached.model, snap.x)));
   const shrink = liveShrink(symbol, interval);
-  const z = Math.log(p0 / (1 - p0)) * shrink.s;
-  // Everything above is the model exactly as before. Now combine it with the market-state reading (market-blend.js).
-  const mixed = blend.apply(z, await msPromise);
+  const zShrunk = Math.log(p0 / (1 - p0)) * shrink.s;
+  const votesByName = {};
+  EXPERTS.forEach((name, e) => { votesByName[name] = snap.found[e].v; });
+  votesByName["Higher-timeframe bias"] = snap.hb;
+  const learnedDir = memory.directionAdjust(symbol, interval, zShrunk, votesByName); // identical until real results exist
+  const z = learnedDir.z;
+  const up = z >= 0;
+  const pModel = sigm(z);
+
+  // ---- 2) THEN the market state: trims confidence only, and feeds the reversal chance. Never changes `up`. ----
+  const ms = await msPromise;
+  const mixed = blend.apply(z, ms);
   const p = mixed.p;
-  const up = p >= 0.5;
+  const rev = blend.reversal(ms, {
+    up, confidence: Math.max(pModel, 1 - pModel), votes: snap.found.map(f => f.v), htf: snap.hb
+  }, memory.reversalParams());
 
   // Plain-language reasons: active strategy readings first, then the strongest model drivers.
   const active = snap.found.map((f, e) => ({ name: EXPERTS[e], v: f.v, why: f.why })).filter(f => f.v);
@@ -676,16 +704,41 @@ async function predictLive(deps, symbol, interval) {
   }]);
 
   return {
-    stale: false, up, p, p0, confidence: Math.max(p, 1 - p), price, priceSource, priceFetchedAt, priceWarning, last: mk.last,
+    stale: false, up, p, p0, zBase: zShrunk, confidence: Math.max(p, 1 - p), price, priceSource, priceFetchedAt, priceWarning, last: mk.last,
     reasons: lines.concat(drivers, mixed.lines), strategies, shrink, evalResult: cached.evalResult, trainSamples: cached.samples,
     trainedAt: new Date(cached.at).toISOString(), htfInterval: htfName || null, htfBias: snap.hb,
-    marketState: mixed.info, msLog: mixed.log
+    marketState: mixed.info, msLog: mixed.log, learnedDir, rev
   };
+}
+
+// Shared by both buttons: the grade, and logging the prediction to the live scoreboard (once per minute per market).
+function gradeOf(r) {
+  const ev = r.evalResult;
+  const confidentOk = ev && ev.ok && ev.confidentCalls.edgeDemonstrated && r.confidence >= 0.55;
+  return ev && ev.ok && ev.edgeDemonstrated ? "EDGE DEMONSTRATED"
+    : confidentOk ? "CONFIDENT CALL (edge shown on unseen data)" : "LEAN ONLY (no demonstrated edge)";
+}
+function recordPrediction(r, symbol, interval, now, direction, grade) {
+  const resolvesAt = now + IV_MS[interval];
+  const recent = log.find(p => p.symbol === symbol && p.interval === interval && now - p.askedAt < 60e3);
+  if (!recent) {
+    log.push({
+      id: now, symbol, interval, direction, pUp: +r.p.toFixed(4), confidence: +r.confidence.toFixed(4), grade,
+      price: r.price, askedAt: now, resolvesAt,
+      strategies: r.strategies.map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 })),
+      zBase: +r.zBase.toFixed(4),           // the model's log-odds before the market state: what learned-memory.js learns from
+      ms: r.msLog,
+      rv: r.rev.log                         // the reversal chance and its inputs, so it can be checked and re-learned
+    });
+    saveLog();
+  }
+  return { resolvesAt, logged: !recent };
 }
 
 // deps: { apiKey, getCandles, normalizeSymbol, normalizeInterval } (same object you give registerPredict)
 function registerLearner(app, deps) {
   loadRemoteLog();
+  memory.init();
   const guard = (req, res) => {
     if (!deps.apiKey) { res.status(503).json({ error: "Market data key is not configured on the server." }); return null; }
     const sym = deps.normalizeSymbol(req.query.symbol || req.query.asset);
@@ -707,27 +760,14 @@ function registerLearner(app, deps) {
       }
 
       const now = Date.now();
-      const resolvesAt = now + IV_MS[interval];
       const direction = r.up ? "UP" : "DOWN";
       const ev = r.evalResult;
-      const confidentOk = ev && ev.ok && ev.confidentCalls.edgeDemonstrated && r.confidence >= 0.55;
-      const grade = ev && ev.ok && ev.edgeDemonstrated ? "EDGE DEMONSTRATED"
-        : confidentOk ? "CONFIDENT CALL (edge shown on unseen data)" : "LEAN ONLY (no demonstrated edge)";
-
-      const recent = log.find(p => p.symbol === symbol && p.interval === interval && now - p.askedAt < 60e3);
-      if (!recent) {
-        log.push({
-          id: now, symbol, interval, direction, pUp: +r.p.toFixed(4), confidence: +r.confidence.toFixed(4), grade,
-          price: r.price, askedAt: now, resolvesAt,
-          strategies: r.strategies.map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 })),
-          ms: r.msLog
-        });
-        saveLog();
-      }
+      const grade = gradeOf(r);
+      const rec = recordPrediction(r, symbol, interval, now, direction, grade);
 
       res.json({
         symbol, interval, direction,
-        call: `Price will be ${r.up ? "ABOVE" : "BELOW"} ${r.price} at ${new Date(resolvesAt).toISOString()}`,
+        call: `Price will be ${r.up ? "ABOVE" : "BELOW"} ${r.price} at ${new Date(rec.resolvesAt).toISOString()}`,
         probabilityUpPct: +(r.p * 100).toFixed(1),
         confidencePct: +(r.confidence * 100).toFixed(1),
         grade,
@@ -736,22 +776,92 @@ function registerLearner(app, deps) {
         priceFetchedAt: new Date(r.priceFetchedAt).toISOString(),
         priceWarning: r.priceWarning,
         askedAt: new Date(now).toISOString(),
-        resolvesAt: new Date(resolvesAt).toISOString(),
+        resolvesAt: new Date(rec.resolvesAt).toISOString(),
+        dataTimestamp: new Date(r.last.t).toISOString(),
+        reasons: r.reasons,
+        strategies: r.strategies,
+        marketState: r.marketState,
+        reversal: r.rev.info,
+        higherTimeframe: { interval: r.htfInterval, bias: r.htfBias > 0 ? "bullish" : r.htfBias < 0 ? "bearish" : "neutral" },
+        learning: {
+          modelTrainedAt: r.trainedAt, trainingCandles: r.trainSamples,
+          liveResultsUsed: r.shrink.n,
+          confidenceAdjustedByLiveResults: r.shrink.s < 1,
+          liveAdjustmentFactor: +r.shrink.s.toFixed(2),
+          learnedMemory: { resultsLearnedFromForThisMarket: r.learnedDir.n, correctionApplied: r.learnedDir.adj, phasedInAtPct: Math.round(r.learnedDir.ramp * 100) }
+        },
+        verdict: verdictText(ev),
+        modelTest: ev,
+        logged: rec.logged,
+        note: "Built from this pair's real candles: strategy detectors + indicators, learned weights, tested on unseen data above. The live scoreboard (/api/predictions) is the final judge."
+      });
+    } catch (err) {
+      res.status(502).json({ error: err.message || "Prediction error." });
+    }
+  });
+
+  // "Predict direction + reversal chance": the SAME direction call as /api/predict (decided first, untouched), then the
+  // direction's accuracy and the chance price ends on the other side of the entry price. Logged to the scoreboard too.
+  // Example: /api/predict-reversal?symbol=BTC/USD&interval=5min
+  app.get("/api/predict-reversal", async (req, res) => {
+    try {
+      const symbol = guard(req, res); if (!symbol) return;
+      const interval = deps.normalizeInterval(req.query.interval || req.query.timeframe);
+      if (!interval) return res.status(422).json({ error: "That timeframe is not supported yet. Use 1, 5, 15, 30, 45 minutes, 1 hour or 4 hours." });
+
+      await resolveDue(deps);
+      const r = await predictLive(deps, symbol, interval);
+      if (r.stale) {
+        return res.status(200).json({ symbol, interval, direction: "NO DATA", error: "Latest candle is stale - the market looks closed, so no prediction was made.", dataTimestamp: r.dataTimestamp });
+      }
+
+      const now = Date.now();
+      const direction = r.up ? "UP" : "DOWN";
+      const ev = r.evalResult;
+      const grade = gradeOf(r);
+      const rec = recordPrediction(r, symbol, interval, now, direction, grade);
+
+      const mine = tally(log.filter(p => p.symbol === symbol && p.interval === interval));
+      const band = ev && ev.ok ? ev.byConfidence.find(b => {
+        const lo = parseFloat(b.band), c = r.confidence * 100;
+        return c >= lo && (b.band.endsWith("+") || c < lo + 5);
+      }) : null;
+      const directionAccuracy = {
+        modelAccuracyOnUnseenCandlesPct: ev && ev.ok ? ev.unseenAccuracyPct : null,
+        unseenCandles: ev && ev.ok ? ev.unseenSamples : 0,
+        ci95: ev && ev.ok ? ev.ci95 : null,
+        accuracyAtThisConfidencePct: band && band.n ? band.accuracyPct : null,
+        callsAtThisConfidence: band ? band.n : 0,
+        liveResolvedPredictions: mine.resolved, liveHitRatePct: mine.hitRatePct, liveCi95: mine.ci95,
+        edgeDemonstrated: Boolean(ev && ev.ok && ev.edgeDemonstrated),
+        meaning: "How often this direction call has really been right: on candles the model never saw, and in live predictions for this pair and timeframe. 50% is a coin flip."
+      };
+
+      res.json({
+        symbol, interval, direction,
+        call: `Price will be ${r.up ? "ABOVE" : "BELOW"} ${r.price} at ${new Date(rec.resolvesAt).toISOString()}`,
+        confidencePct: +(r.confidence * 100).toFixed(1),
+        grade,
+        directionAccuracy,
+        reversal: r.rev.info,
+        currentPrice: r.price,
+        priceSource: r.priceSource,
+        priceFetchedAt: new Date(r.priceFetchedAt).toISOString(),
+        priceWarning: r.priceWarning,
+        askedAt: new Date(now).toISOString(),
+        resolvesAt: new Date(rec.resolvesAt).toISOString(),
         dataTimestamp: new Date(r.last.t).toISOString(),
         reasons: r.reasons,
         strategies: r.strategies,
         marketState: r.marketState,
         higherTimeframe: { interval: r.htfInterval, bias: r.htfBias > 0 ? "bullish" : r.htfBias < 0 ? "bearish" : "neutral" },
         learning: {
-          modelTrainedAt: r.trainedAt, trainingCandles: r.trainSamples,
-          liveResultsUsed: r.shrink.n,
-          confidenceAdjustedByLiveResults: r.shrink.s < 1,
-          liveAdjustmentFactor: +r.shrink.s.toFixed(2)
+          liveResultsUsed: r.shrink.n, liveAdjustmentFactor: +r.shrink.s.toFixed(2),
+          learnedMemory: { resultsLearnedFromForThisMarket: r.learnedDir.n, correctionApplied: r.learnedDir.adj, phasedInAtPct: Math.round(r.learnedDir.ramp * 100) }
         },
         verdict: verdictText(ev),
-        modelTest: ev,
-        logged: !recent,
-        note: "Built from this pair's real candles: strategy detectors + indicators, learned weights, tested on unseen data above. The live scoreboard (/api/predictions) is the final judge."
+        logged: rec.logged,
+        note: "The direction is decided first, exactly like the Predict price direction button, and nothing after it can change it. The reversal chance is added on top and checked against real results on /api/predictions."
       });
     } catch (err) {
       res.status(502).json({ error: err.message || "Prediction error." });
@@ -766,6 +876,7 @@ function registerLearner(app, deps) {
         scoreboard: scoreboard(), recent: log.slice(-30).reverse(),
         strategyLiveResults: liveStrategyStats(log),
         marketStateBlend: blend.check(log),
+        learnedMemory: memory.status(),
         note: "Hit rate needs at least ~100 resolved predictions before it means much. Predictions are kept on the server's disk (or in Upstash if you set it up), and free hosts can wipe the disk on restart."
       });
     } catch (err) {
@@ -785,6 +896,7 @@ function registerLearner(app, deps) {
             edgeDemonstrated: v.evalResult.ok ? v.evalResult.edgeDemonstrated : false
           })),
           liveScoreboard: scoreboard(),
+          learnedMemory: memory.status(),
           strategiesKnown: STAT_NAMES.concat(["Hour-of-day (session) bias", "13 indicator features: momentum, EMAs, RSI, MACD, stochastic, Bollinger, ADX, candle shape"]),
           tip: "Add ?symbol=EUR/USD&interval=5min for the full report on one market."
         });
@@ -814,6 +926,7 @@ function registerLearner(app, deps) {
         },
         liveScoreboardForThisMarket: tally(mine),
         strategyLiveResults: liveStrategyStats(mine),
+        learnedMemory: memory.report(symbol, interval),
         honesty: "Each strategy's hit rate is shown on the learning window, the unseen window and live results. A strategy whose 95% range includes 50% has not been shown to work here."
       });
     } catch (err) {
