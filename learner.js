@@ -21,6 +21,15 @@
 //  6. Market state (see market-blend.js): before answering it reads the stable/volatile meter (with whipsaw),
 //     volume and live movement. That reading only TRIMS the displayed confidence and feeds the REVERSAL CHANCE.
 //     It never changes the UP/DOWN call. The direction is decided first, from the model alone.
+//  7. Upgrades (each has an on/off switch, see flags.js, and each is A/B tracked, see ab.js):
+//       - gradient-boosted trees averaged with the logistic model (gbm.js), only if they help on unseen data
+//       - walk-forward validation and a multiple-testing guard (validation.js): adjust confidence, the
+//         "edge demonstrated" grade and strategy weights. They never turn a call into "NO CALL"
+//       - confidence calibration from real results (calibration.js): "60% confident" should mean 60% right
+//       - order-book / trade-flow, funding / open interest / liquidations (orderflow.js, derivatives.js): crypto only,
+//         feed the reversal chance and trim confidence when they work against the call
+//       - CPI / FOMC / NFP event filter (events.js): flags and trims confidence, never skips a call
+//       - cost-aware outcomes after spread and fees (outcomes.js)
 //
 // Buttons:
 //   /api/predict           "Predict price direction": the direction call (unchanged behaviour).
@@ -28,7 +37,8 @@
 //                          direction's accuracy and the chance the price ends on the other side of the entry price.
 //
 // Install: in server.js, call registerLearner(...) BEFORE registerPredict(...). It takes over
-// /api/predict and /api/predictions with the same response fields, and adds /api/predict-reversal and /api/learning.
+// /api/predict and /api/predictions with the same response fields, and adds /api/predict-reversal, /api/learning
+// and the upgrade endpoints (see upgrades-api.js).
 //
 // A short-term direction call is close to a coin flip on most markets. If no edge is shown on unseen
 // data, this file says so instead of pretending.
@@ -38,6 +48,12 @@ const path = require("path");
 const base = require("./predict");
 const blend = require("./market-blend");
 const memory = require("./learned-memory");
+const flags = require("./flags");
+const gbmLib = require("./gbm");
+const calibration = require("./calibration");
+const upgrades = require("./upgrades");
+const outcomes = require("./outcomes");
+const ab = require("./ab");
 
 const IV_MS = { "1min": 60e3, "5min": 300e3, "15min": 900e3, "30min": 1800e3, "45min": 2700e3, "1h": 3600e3, "4h": 14400e3 };
 // Top-down: the higher timeframe that sets the bias for each trading timeframe.
@@ -434,7 +450,7 @@ function scoreP(P, Y, majority) {
   }
   const [lo, hi] = base.wilson(hits, n), [lo55, hi55] = base.wilson(ge55.hits, ge55.n);
   return {
-    unseenSamples: n, unseenAccuracyPct: pct(hits, n), ci95: [lo, hi], alwaysGuessMajorityPct: pct(baseHits, n),
+    unseenSamples: n, unseenHits: hits, unseenAccuracyPct: pct(hits, n), ci95: [lo, hi], alwaysGuessMajorityPct: pct(baseHits, n),
     edgeDemonstrated: n >= 300 && lo > 50,
     confidentCalls: { minConfidencePct: 55, n: ge55.n, accuracyPct: pct(ge55.hits, ge55.n), ci95: [lo55, hi55], edgeDemonstrated: ge55.n >= 100 && lo55 > 50 },
     byConfidence: bands.map(b => ({ band: b.band, n: b.n, accuracyPct: pct(b.hits, b.n), ci95: base.wilson(b.hits, b.n) }))
@@ -462,7 +478,7 @@ function evaluateItems(items) {
   const diff = +(ens.unseenAccuracyPct - bAcc).toFixed(1);
   const se = Math.sqrt(0.5 / test.length) * 100;
 
-  return {
+  const res = {
     ok: true, trainSamples: split, ...ens,
     baselineModel: { unseenAccuracyPct: bAcc, ci95: [bLo, bHi] },
     strategiesVsBaselinePoints: diff,
@@ -470,20 +486,25 @@ function evaluateItems(items) {
     strategyStatsLearningWindow: expertStats(items, 0, split),
     strategyStatsUnseen: expertStats(items, split + 1, m)
   };
+  // Hidden (not sent to the browser): what upgrades.trainExtras needs to build on this same unseen test.
+  Object.defineProperty(res, "_h", { value: { P, yte, model, table, train, test }, enumerable: false, configurable: true, writable: true });
+  return res;
 }
 
 // ---------- model cache ----------
 const modelCache = new Map();
 const ttlFor = interval => Math.max(120e3, Math.min(10 * 60e3, IV_MS[interval]));
 
-function trainFor(closed, htf, interval) {
+function trainFor(closed, htf, interval, key) {
   const items = buildItems(closed, htf, interval);
   if (items.length < 400) return { error: "Not enough history for this pair and timeframe." };
   const evalResult = evaluateItems(items);
   const table = hourTable(items);
   const model = fitWeighted(withHour(items, table, true), items.map(it => it.y));
+  // Upgrades: gradient-boosted trees, walk-forward, multiple-testing guard, strategy weights, calibration evidence.
+  const extras = upgrades.trainExtras(items, evalResult, { withHour, hourTable, fitWeighted, probUp: base.probUp, BASE_N, STAT_NAMES, table, key });
   return {
-    model, table, evalResult, samples: items.length, htfUsed: Boolean(makeHtf(htf, 1)),
+    model, table, evalResult, samples: items.length, htfUsed: Boolean(makeHtf(htf, 1)), ...extras,
     window: { from: new Date(closed[items[0].i].t).toISOString(), to: new Date(closed[items[items.length - 1].i + 1].t).toISOString() }
   };
 }
@@ -534,6 +555,7 @@ async function resolveDue(deps, force) {
       p.exitPrice = ex.o;
       if (ex.o === p.price) p.outcome = "DRAW";
       else p.outcome = (p.direction === "UP") === (ex.o > p.price) ? "WIN" : "LOSS";
+      if (flags.on("COSTAWARE")) outcomes.annotate(p); // move in the called direction minus spread and fees
     }
   }
   memory.learnResolved(log); // every right and wrong call teaches the permanent memory
@@ -610,7 +632,7 @@ function modelFor(symbol, interval, mk) {
   const key = symbol + "|" + interval;
   let cached = modelCache.get(key);
   if (!cached || mk.now - cached.at > ttlFor(interval)) {
-    const t = trainFor(mk.closed, mk.htf, interval);
+    const t = trainFor(mk.closed, mk.htf, interval, key);
     if (t.error) throw new Error(t.error);
     cached = { at: mk.now, ...t };
     modelCache.set(key, cached);
@@ -622,9 +644,11 @@ function verdictText(ev) {
   if (!ev || !ev.ok) return "No model test available.";
   const base_ = `${ev.unseenAccuracyPct}% on ${ev.unseenSamples} unseen candles (95% range ${ev.ci95[0]}-${ev.ci95[1]}%)`;
   const vs = ev.strategiesClearlyHelp ? " The strategy readings clearly beat the plain indicator model." : " The strategy readings did not clearly beat the plain indicator model.";
+  const g = ev.upgrades && ev.upgrades.guard && ev.upgrades.guard.demotedByGuard
+    ? ` This looked like an edge until the multiple-testing guard counted the ${ev.upgrades.testedMarkets} markets tested so far (the bar rises with every market tried), and it did not hold up.` : "";
   if (ev.edgeDemonstrated) return `Edge demonstrated on unseen data: ${base_}.${vs} Still confirm it on the live scoreboard.`;
-  if (ev.confidentCalls.edgeDemonstrated) return `Overall no edge (${base_}), but the more confident calls did beat 50% on unseen data: ${ev.confidentCalls.accuracyPct}% over ${ev.confidentCalls.n} calls. Treat low-confidence calls as coin flips.`;
-  return `No demonstrable edge for this pair and timeframe: ${base_}. The UP/DOWN call is a lean, not a signal.`;
+  if (ev.confidentCalls.edgeDemonstrated) return `Overall no edge (${base_}), but the more confident calls did beat 50% on unseen data: ${ev.confidentCalls.accuracyPct}% over ${ev.confidentCalls.n} calls. Treat low-confidence calls as coin flips.${g}`;
+  return `No demonstrable edge for this pair and timeframe: ${base_}. The UP/DOWN call is a lean, not a signal.${g}`;
 }
 
 function liveSnapshot(closed, htf, interval, cached) {
@@ -641,12 +665,17 @@ function liveSnapshot(closed, htf, interval, cached) {
   return { x, found, hb, hbias };
 }
 
+const clampP = p => Math.min(1 - 1e-6, Math.max(1e-6, p));
+const stripInternal = o => (o && typeof o === "object" ? Object.fromEntries(Object.entries(o).filter(([k]) => k[0] !== "_")) : o);
+
 async function predictLive(deps, symbol, interval) {
   const mk = await loadMarket(deps, symbol, interval);
   if (mk.stale) return { stale: true, dataTimestamp: new Date(mk.last.t).toISOString() };
   // Market state (stable/volatile meter with whipsaw, volume, live movement): read fresh, in parallel while the model
   // below loads. It is only used AFTER the direction is decided. Never throws.
   const msPromise = blend.fetchSafe(symbol, interval);
+  // Event filter, order flow, funding / open interest / liquidations: read fresh, in parallel. Never throws.
+  const exPromise = upgrades.fetchExtras(symbol, IV_MS[interval], mk.now);
   const cached = modelFor(symbol, interval, mk);
   const snap = liveSnapshot(mk.closed, mk.htf, interval, cached);
 
@@ -664,25 +693,57 @@ async function predictLive(deps, symbol, interval) {
     } catch (_) { priceWarning = "Live quote was unavailable, so the latest candle close is shown instead."; }
   }
 
-  // ---- 1) DIRECTION FIRST, from the model alone (plus what learned-memory.js has learned from real results) ----
-  const p0 = Math.min(1 - 1e-6, Math.max(1e-6, base.probUp(cached.model, snap.x)));
+  // ---- 1) DIRECTION FIRST, from the model (plus what learned-memory.js has learned from real results) ----
+  const p0 = clampP(base.probUp(cached.model, snap.x));
   const shrink = liveShrink(symbol, interval);
-  const zShrunk = Math.log(p0 / (1 - p0)) * shrink.s;
   const votesByName = {};
   EXPERTS.forEach((name, e) => { votesByName[name] = snap.found[e].v; });
   votesByName["Higher-timeframe bias"] = snap.hb;
-  const learnedDir = memory.directionAdjust(symbol, interval, zShrunk, votesByName); // identical until real results exist
-  const z = learnedDir.z;
-  const up = z >= 0;
-  const pModel = sigm(z);
-
-  // ---- 2) THEN the market state: trims confidence only, and feeds the reversal chance. Never changes `up`. ----
   const ms = await msPromise;
-  const mixed = blend.apply(z, ms);
-  const p = mixed.p;
-  const rev = blend.reversal(ms, {
+  const ex = await exPromise;
+  const calibrator = flags.on("CALIBRATION") ? upgrades.calibratorFor(log, symbol, interval, cached) : null;
+  const gbmP = cached.gbm && cached.gbmWeight > 0 ? gbmLib.prob(cached.gbm, snap.x) : null;
+  const z0 = Math.log(p0 / (1 - p0));
+
+  // The whole pipeline as a function, so the same prediction can be recomputed with any upgrade switched off (A/B tracking).
+  const pipe = off => {
+    const isOn = f => flags.on(f) && !off.has(f);
+    let z = z0;
+    if (isOn("MTGUARD")) z += upgrades.strategyAdjust(cached.model, cached.stratMult, snap.x, BASE_N); // weights of unproven strategies reduced
+    if (isOn("GBM") && gbmP != null) z = (1 - cached.gbmWeight) * z + cached.gbmWeight * Math.log(clampP(gbmP) / (1 - clampP(gbmP)));
+    if (isOn("WALKFORWARD")) z *= cached.valFactor;                       // confidence factor from walk-forward validation
+    const zShrunk = z * shrink.s;                                          // live results trail the model: shrink confidence
+    const learnedDir = memory.directionAdjust(symbol, interval, zShrunk, votesByName); // identical until real results exist
+    const zf = learnedDir.z, up = zf >= 0, pModel = sigm(zf);
+    // ---- 2) THEN the market state, event / order-flow / derivatives trims: confidence only. Never change `up`. ----
+    const mixed = blend.apply(zf, ms);
+    const tr = upgrades.trims(ex, up, off);
+    const pT = tr.factor < 1 ? sigm(upgrades.logit(mixed.p) * tr.factor) : mixed.p;
+    const confRaw = Math.max(pT, 1 - pT);
+    // ---- 3) LAST: calibration from real results ("60% confident" should mean 60% right). Cannot flip the call. ----
+    const calInfo = isOn("CALIBRATION") && calibrator ? calibration.apply(calibrator, confRaw) : null;
+    const conf = calInfo ? calInfo.c : confRaw;
+    return { zShrunk, learnedDir, up, pModel, mixed, tr, confRaw, conf, calInfo, p: up ? conf : 1 - conf };
+  };
+  const main = pipe(new Set());
+  const abMap = {};
+  const tryOff = (name, relevant) => {
+    if (!relevant || !flags.on(name)) return;
+    const alt = pipe(new Set([name]));
+    if (Math.abs(alt.p - main.p) > 1e-6) abMap[name] = +alt.p.toFixed(4);
+  };
+  tryOff("GBM", gbmP != null);
+  tryOff("MTGUARD", cached.stratMult.some(m => m !== 1));
+  tryOff("WALKFORWARD", cached.valFactor !== 1);
+  tryOff("CALIBRATION", Boolean(calibrator));
+  tryOff("EVENTS", Boolean(ex.events));
+  tryOff("ORDERFLOW", Boolean(ex.orderflow && ex.orderflow.available));
+  tryOff("DERIVATIVES", Boolean(ex.derivs && ex.derivs.available));
+
+  const up = main.up, pModel = main.pModel, mixed = main.mixed, p = main.p, confidence = main.conf;
+  const rev = upgrades.extendReversal(blend.reversal(ms, {
     up, confidence: Math.max(pModel, 1 - pModel), votes: snap.found.map(f => f.v), htf: snap.hb
-  }, memory.reversalParams());
+  }, memory.reversalParams()), ex, up);
 
   // Plain-language reasons: active strategy readings first, then the strongest model drivers.
   const active = snap.found.map((f, e) => ({ name: EXPERTS[e], v: f.v, why: f.why })).filter(f => f.v);
@@ -695,6 +756,14 @@ async function predictLive(deps, symbol, interval) {
     .sort((a, b) => Math.abs(b.c) - Math.abs(a.c)).slice(0, 2)
     .map(d => `${d.name} leans ${d.c >= 0 ? "UP" : "DOWN"}${(d.c >= 0) === up ? "" : " (against the call)"}`);
 
+  const upLines = [];
+  if (flags.on("GBM") && gbmP != null) upLines.push(`Gradient-boosted trees lean ${gbmP >= 0.5 ? "UP" : "DOWN"} (${(Math.max(gbmP, 1 - gbmP) * 100).toFixed(1)}%)${(gbmP >= 0.5) === up ? ", agreeing with the call" : ", against the call"}. They are blended in at ${Math.round(cached.gbmWeight * 100)}% weight because they beat the plain model on unseen data.`);
+  if (flags.on("WALKFORWARD") && cached.valFactor < 1 && cached.evalResult.upgrades) upLines.push("Walk-forward check: " + cached.evalResult.upgrades.valReason);
+  if (main.calInfo && main.calInfo.adjusted && Math.abs(main.calInfo.c - main.calInfo.raw) >= 0.005) {
+    const cal = calibration.describe(calibrator);
+    upLines.push(`Calibration: raw confidence ${(main.calInfo.raw * 100).toFixed(1)}% became ${(main.calInfo.c * 100).toFixed(1)}%, because in real results calls this confident were right about ${(main.calInfo.target * 100).toFixed(1)}% of the time (${cal.liveResultsThisMarket} live and ${cal.heldOutTestCalls} held-out results, applied at ${cal.strengthPct}% strength).`);
+  }
+
   const strategies = EXPERTS.map((name, e) => ({
     name, signal: snap.found[e].v > 0 ? "UP" : snap.found[e].v < 0 ? "DOWN" : "none",
     why: snap.found[e].why || null, weight: +cached.model.w[BASE_N + e].toFixed(3)
@@ -703,11 +772,23 @@ async function predictLive(deps, symbol, interval) {
     why: htfName ? `${htfName} trend` : "not available", weight: +cached.model.w[BASE_N + 8].toFixed(3)
   }]);
 
+  const ev = cached.evalResult;
+  const upgradesInfo = {
+    features: Object.fromEntries(flags.status().map(f => [f.feature, f.on])),
+    calibration: main.calInfo ? { rawConfidencePct: +(main.calInfo.raw * 100).toFixed(1), calibratedConfidencePct: +(main.calInfo.c * 100).toFixed(1), strengthPct: Math.round(main.calInfo.lambda * 100) } : { applied: false, note: "Not enough real results yet, or switched off." },
+    gbm: gbmP != null ? { leans: gbmP >= 0.5 ? "UP" : "DOWN", confidencePct: +(Math.max(gbmP, 1 - gbmP) * 100).toFixed(1), weightPct: Math.round(cached.gbmWeight * 100) } : { used: false, detail: ev && ev.upgrades ? ev.upgrades.gbm : null },
+    validation: ev && ev.upgrades ? { testedMarkets: ev.upgrades.testedMarkets, adjustedZ: ev.upgrades.adjustedZ, confidenceFactor: flags.on("WALKFORWARD") ? cached.valFactor : 1, walkForward: ev.upgrades.walkForward && ev.upgrades.walkForward.ok ? { pooledAccuracyPct: ev.upgrades.walkForward.pooled.accuracyPct, windowsAbove50: `${ev.upgrades.walkForward.foldsAbove50}/${ev.upgrades.walkForward.nFolds}` } : null } : null,
+    events: ex.events ? { available: ex.events.available, flagged: ex.events.flagged, next: ex.events.next || null, confidenceFactor: ex.events.factor } : null,
+    orderFlow: stripInternal(ex.orderflow), derivatives: stripInternal(ex.derivs),
+    confidenceTrims: main.tr.parts, abComparedFeatures: Object.keys(abMap)
+  };
+
   return {
-    stale: false, up, p, p0, zBase: zShrunk, confidence: Math.max(p, 1 - p), price, priceSource, priceFetchedAt, priceWarning, last: mk.last,
-    reasons: lines.concat(drivers, mixed.lines), strategies, shrink, evalResult: cached.evalResult, trainSamples: cached.samples,
+    stale: false, up, p, p0, zBase: main.zShrunk, confidence, confRaw: main.confRaw, price, priceSource, priceFetchedAt, priceWarning, last: mk.last,
+    reasons: lines.concat(drivers, mixed.lines, main.tr.lines, upLines), strategies, shrink, evalResult: ev, trainSamples: cached.samples,
     trainedAt: new Date(cached.at).toISOString(), htfInterval: htfName || null, htfBias: snap.hb,
-    marketState: mixed.info, msLog: mixed.log, learnedDir, rev
+    marketState: mixed.info, msLog: mixed.log, learnedDir: main.learnedDir, rev,
+    ab: abMap, exLog: upgrades.compactExtras(ex), calLog: main.calInfo ? { raw: +main.calInfo.raw.toFixed(4), to: +main.calInfo.c.toFixed(4) } : null, upgradesInfo
   };
 }
 
@@ -724,11 +805,14 @@ function recordPrediction(r, symbol, interval, now, direction, grade) {
   if (!recent) {
     log.push({
       id: now, symbol, interval, direction, pUp: +r.p.toFixed(4), confidence: +r.confidence.toFixed(4), grade,
+      confRaw: +r.confRaw.toFixed(4),       // confidence before calibration: what calibration.js learns from
       price: r.price, askedAt: now, resolvesAt,
       strategies: r.strategies.map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 })),
       zBase: +r.zBase.toFixed(4),           // the model's log-odds before the market state: what learned-memory.js learns from
       ms: r.msLog,
-      rv: r.rev.log                         // the reversal chance and its inputs, so it can be checked and re-learned
+      rv: r.rev.log,                        // the reversal chance and its inputs, so it can be checked and re-learned
+      ab: r.ab,                             // the same prediction recomputed with each upgrade switched off (see ab.js)
+      ex: r.exLog, cal: r.calLog
     });
     saveLog();
   }
@@ -739,12 +823,15 @@ function recordPrediction(r, symbol, interval, now, direction, grade) {
 function registerLearner(app, deps) {
   loadRemoteLog();
   memory.init();
+  upgrades.init();
   const guard = (req, res) => {
     if (!deps.apiKey) { res.status(503).json({ error: "Market data key is not configured on the server." }); return null; }
     const sym = deps.normalizeSymbol(req.query.symbol || req.query.asset);
     if (sym.error) { res.status(422).json({ error: sym.error }); return null; }
     return sym.symbol;
   };
+  // Upgrade endpoints: /api/upgrades, /api/events, /api/orderflow, /api/derivatives, /api/calibration (see upgrades-api.js).
+  require("./upgrades-api").register(app, deps, { getLog: () => log, modelCache, guard });
 
   // Example: /api/predict?symbol=EUR/USD&interval=5min
   app.get("/api/predict", async (req, res) => {
@@ -782,6 +869,7 @@ function registerLearner(app, deps) {
         strategies: r.strategies,
         marketState: r.marketState,
         reversal: r.rev.info,
+        upgrades: r.upgradesInfo,
         higherTimeframe: { interval: r.htfInterval, bias: r.htfBias > 0 ? "bullish" : r.htfBias < 0 ? "bearish" : "neutral" },
         learning: {
           modelTrainedAt: r.trainedAt, trainingCandles: r.trainSamples,
@@ -854,6 +942,7 @@ function registerLearner(app, deps) {
         reasons: r.reasons,
         strategies: r.strategies,
         marketState: r.marketState,
+        upgrades: r.upgradesInfo,
         higherTimeframe: { interval: r.htfInterval, bias: r.htfBias > 0 ? "bullish" : r.htfBias < 0 ? "bearish" : "neutral" },
         learning: {
           liveResultsUsed: r.shrink.n, liveAdjustmentFactor: +r.shrink.s.toFixed(2),
@@ -877,6 +966,8 @@ function registerLearner(app, deps) {
         strategyLiveResults: liveStrategyStats(log),
         marketStateBlend: blend.check(log),
         learnedMemory: memory.status(),
+        costAware: outcomes.summary(log),
+        abTest: ab.report(log),
         note: "Hit rate needs at least ~100 resolved predictions before it means much. Predictions are kept on the server's disk (or in Upstash if you set it up), and free hosts can wipe the disk on restart."
       });
     } catch (err) {
@@ -927,6 +1018,7 @@ function registerLearner(app, deps) {
         liveScoreboardForThisMarket: tally(mine),
         strategyLiveResults: liveStrategyStats(mine),
         learnedMemory: memory.report(symbol, interval),
+        calibration: calibration.describe(upgrades.calibratorFor(log, symbol, interval, cached)),
         honesty: "Each strategy's hit rate is shown on the learning window, the unseen window and live results. A strategy whose 95% range includes 50% has not been shown to work here."
       });
     } catch (err) {
