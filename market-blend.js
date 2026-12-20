@@ -29,7 +29,8 @@ const REVERSAL_NAMES = {
   whipsaw: "Whipsaw", volatility: "Volatility", volume: "Volume", movement: "Live movement",
   strategies: "Strategy readings", htf: "Higher-timeframe bias"
 };
-const TIMEOUT_MS = 8000;
+const TIMEOUT_MS = 12000;   // was 8000: a busy or just-woken free server often needs longer
+let lastFail = null;        // why the last market-state read failed, so the card can say so instead of a generic message
 const isOff = () => String(process.env.MARKET_STATE_BLEND || "").toLowerCase() === "off";
 const sig = z => 1 / (1 + Math.exp(-z));
 const logit = p => Math.log(p / (1 - p));
@@ -38,15 +39,20 @@ const conf = p => Math.max(p, 1 - p);
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 // Reads the SAME /api/market-state reading your button shows, from this server, so both always agree. Never cached.
-async function readState(symbol, interval) {
+async function readState(symbol, interval, attempt = 1) {
   const url = "http://127.0.0.1:" + (process.env.PORT || 3000) + "/api/market-state?symbol=" + encodeURIComponent(symbol) + "&interval=" + encodeURIComponent(interval) + "&_=" + Date.now();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
   try {
     const res = await fetch(url, { signal: ctrl.signal, headers: { Accept: "application/json" }, cache: "no-store" });
-    if (!res.ok) return null;
+    if (!res.ok) { lastFail = "the market-state service answered HTTP " + res.status; if (attempt === 1) return readState(symbol, interval, 2); return null; }
     const d = await res.json();
-    if (!d || d.ok !== true || !Number.isFinite(d.meter)) return null;
+    if (!d || d.ok !== true || !Number.isFinite(d.meter)) {
+      lastFail = "the market-state service said: " + ((d && d.error) || "no usable reading for this market");
+      if (attempt === 1) return readState(symbol, interval, 2);
+      return null;
+    }
+    lastFail = null;
     const v = d.volume && d.volume.available ? d.volume : null;
     const m = d.movement && d.movement.available ? d.movement : null;
     return {
@@ -62,7 +68,7 @@ async function readState(symbol, interval) {
 // Never throws and never blocks a prediction: any problem just means "no market-state reading this time".
 function fetchSafe(symbol, interval) {
   if (isOff()) return Promise.resolve(null);
-  return readState(symbol, interval).catch(() => null);
+  return readState(symbol, interval).catch(e => { lastFail = e && e.name === "AbortError" ? "it took longer than " + TIMEOUT_MS / 1000 + " seconds to answer" : "the market-state service could not be reached (" + ((e && e.message) || "error") + ")"; return null; });
 }
 
 // z = the model's log-odds (after its own live-results shrink and learned corrections). Trims confidence only:
@@ -72,7 +78,7 @@ function apply(z, ctx) {
   const out = { p: pBefore, lines: [], info: null, log: null };
   if (isOff()) return out;
   if (!ctx) {
-    out.lines.push("Market state: could not be read this time, so this prediction uses the model's own reading only.");
+    out.lines.push("Market state: could not be read this time" + (lastFail ? " (" + lastFail + ")" : "") + ", so this prediction uses the model's own reading only.");
     out.info = { used: false };
     return out;
   }
