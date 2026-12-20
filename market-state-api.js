@@ -456,4 +456,4 @@ function registerMarketState(app, deps) {
   });
 }
 
-module.exports = { registerMarketState, marketState };
+module.exports = { registerMarketState, marketState, loadCandles };

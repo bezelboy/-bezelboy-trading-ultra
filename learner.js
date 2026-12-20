@@ -55,6 +55,7 @@ const upgrades = require("./upgrades");
 const outcomes = require("./outcomes");
 const revprice = require("./reversal-price");
 const orderflow = require("./orderflow");
+const msapi = require("./market-state-api");
 const ab = require("./ab");
 
 const IV_MS = { "1min": 60e3, "5min": 300e3, "15min": 900e3, "30min": 1800e3, "45min": 2700e3, "1h": 3600e3, "4h": 14400e3 };
@@ -679,6 +680,8 @@ async function predictLive(deps, symbol, interval) {
   const msPromise = blend.fetchSafe(symbol, interval);
   // Event filter, order flow, funding / open interest / liquidations: read fresh, in parallel. Never throws.
   const exPromise = upgrades.fetchExtras(symbol, IV_MS[interval], mk.now);
+  // Candles with real traded volume (crypto and stocks) for the reversal levels; the same source the market-state button uses. Never throws.
+  const volPromise = flags.on("REVERSALPRICE") ? msapi.loadCandles(deps, symbol, interval, Date.now()).then(v => (v && v.volumeFeed ? v.all : null)).catch(() => null) : Promise.resolve(null);
   const cached = modelFor(symbol, interval, mk);
   const snap = liveSnapshot(mk.closed, mk.htf, interval, cached);
 
@@ -751,7 +754,8 @@ async function predictLive(deps, symbol, interval) {
   let rp = null;
   if (flags.on("REVERSALPRICE")) {
     const lrn = revprice.learnFrom(log, symbol, interval);
-    try { rp = revprice.compute({ candles: mk.closed, price, up, symbol, htf: mk.htf, htfName: HTF[interval], learn: lrn }); } catch (e) { rp = { available: false, reason: "Could not be worked out: " + e.message }; }
+    const volCandles = await volPromise;
+    try { rp = revprice.compute({ candles: mk.closed, price, up, symbol, htf: mk.htf, htfName: HTF[interval], learn: lrn, volCandles }); } catch (e) { rp = { available: false, reason: "Could not be worked out: " + e.message }; }
     if (rp && rp.available) {
       // Order book at the candidate levels (crypto), exact counts on the market's candles, expected end price. Never throws.
       try {

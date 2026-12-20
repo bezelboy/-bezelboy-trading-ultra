@@ -162,7 +162,7 @@
       ${pl.nearestLevelAgainstTheCall ? `<small>Nearest level on the other side: ${esc(pl.nearestLevelAgainstTheCall.price)} (${esc(pl.nearestLevelAgainstTheCall.type)}, turned ${esc(pl.nearestLevelAgainstTheCall.timesItTurned)} of ${esc(pl.nearestLevelAgainstTheCall.timesPriceCameHere)} visits).</small>` : ""}
       ${pl.session ? `<small>${esc(pl.session.note)} (this hour is at ${esc(pl.session.activityVsNormalPct)}% of normal activity)</small>` : ""}
       ${pl.orderBook && !pl.orderBook.available ? `<small>Order book: ${esc(pl.orderBook.reason)}</small>` : ""}
-      ${pl.volumeInFeed === false ? `<small>Trading volume is not in this data feed, so volume at price is not used.</small>` : ""}
+      ${pl.volumeInFeed === false ? `<small>No real trading volume is available for this market right now (spot forex has none), so volume at price is not used.</small>` : ""}
       ${pl.learnedFromResults ? `<small>Learned from ${esc(pl.learnedFromResults.finishedMoves)} finished predictions here: end-price scale ${esc(pl.learnedFromResults.endPriceScale)}x, reach scale ${esc(pl.learnedFromResults.reachScale)}x.</small>` : ""}
       <small>${esc(pl.note)}</small>`);
   }

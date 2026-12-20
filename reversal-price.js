@@ -55,7 +55,7 @@ function history(cs, z, kind, tol, A, from = 1, to = cs.length - 1) {
   return { touches, turned };
 }
 
-function compute({ candles, price, up, symbol, htf, htfName, learn }) {
+function compute({ candles, price, up, symbol, htf, htfName, learn, volCandles }) {
   const cs = candles.slice(-LOOK);
   if (cs.length < 120 || !(price > 0)) return { available: false, reason: "Not enough candles to read this market's turning points." };
   const A = atrOf(cs);
@@ -131,12 +131,15 @@ function compute({ candles, price, up, symbol, htf, htfName, learn }) {
     }
     htfZ = { res: zonesFrom(hp, tolH), sup: zonesFrom(lp, tolH) };
   }
-  const hasVol = cs.length && cs.slice(-50).every(c => Number.isFinite(c.v));
+  // Real traded volume (crypto and stocks, from the same exchange candles the market-state button uses).
+  const vcs = (volCandles || []).slice(-LOOK);
+  const hasVol = vcs.length >= 60 && vcs.slice(-50).every(c => Number.isFinite(c.v)) && vcs.reduce((a, c) => a + (c.v || 0), 0) > 0;
   const volAround = L => {
     if (!hasVol) return null;
-    const tot = cs.reduce((a, c) => a + c.v, 0) / cs.length;
-    const near = cs.filter(c => c.l - tol <= L && c.h + tol >= L).reduce((a, c) => a + c.v, 0) / Math.max(1, cs.filter(c => c.l - tol <= L && c.h + tol >= L).length);
-    return tot > 0 ? near / tot : null;
+    const avg = vcs.reduce((a, c) => a + c.v, 0) / vcs.length;
+    const near = vcs.filter(c => c.l - tol <= L && c.h + tol >= L);
+    if (near.length < 3 || !(avg > 0)) return null;
+    return (near.reduce((a, c) => a + c.v, 0) / near.length) / avg;
   };
 
   // thin-session check: is this hour of the day normally quiet in this market?
@@ -155,7 +158,7 @@ function compute({ candles, price, up, symbol, htf, htfName, learn }) {
     const rf = refList.find(r => r.label !== "round number" && Math.abs(r.level - z.level) <= tol);
     if (rf) c.push({ type: "dayWeek", text: `Near ${rf.label} (${rnd(rf.level, price)})` });
     const v = volAround(z.level);
-    if (v != null && v >= 1.3) c.push({ type: "volume", text: `${v.toFixed(1)}x the usual trading volume happened around this price` });
+    if (v != null && v >= 1.3) c.push({ type: "volume", text: `Candles that traded at this price averaged ${v.toFixed(1)}x the usual volume` });
     return c;
   };
 
