@@ -54,16 +54,17 @@ function fresh() {
   };
 }
 
-let mem = fresh();
+let mem = fresh(), fromDisk = false;
 try {
   const j = JSON.parse(fs.readFileSync(FILE, "utf8"));
-  if (j && j.version === 1) mem = Object.assign(fresh(), j);
+  if (j && j.version === 1) { mem = Object.assign(fresh(), j); fromDisk = true; }
 } catch (_) {}
 
 let saveTimer = null;
+let remoteLoaded = !(UP_URL && UP_TOKEN);
 function save() {
   try { fs.writeFileSync(FILE, JSON.stringify(mem)); } catch (_) {}
-  if (!UP_URL || !UP_TOKEN) return;
+  if (!UP_URL || !UP_TOKEN || !remoteLoaded) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     try { await fetch(`${UP_URL}/set/${UP_KEY}`, { method: "POST", headers: { Authorization: `Bearer ${UP_TOKEN}` }, body: JSON.stringify(mem) }); } catch (_) {}
@@ -72,15 +73,17 @@ function save() {
 
 // Call once at startup. Restores the memory from Upstash if that copy is newer than the disk copy.
 async function init() {
-  if (!UP_URL || !UP_TOKEN) return;
+  if (remoteLoaded) return;
   try {
     const r = await fetch(`${UP_URL}/get/${UP_KEY}`, { headers: { Authorization: `Bearer ${UP_TOKEN}` } });
     const j = await r.json();
+    if (!r.ok || !j || j.error) throw new Error("storage read failed");
     if (j && typeof j.result === "string") {
       const remote = JSON.parse(j.result);
-      if (remote && remote.version === 1 && String(remote.updatedAt) > String(mem.updatedAt)) mem = Object.assign(fresh(), remote);
+      if (remote && remote.version === 1 && (!fromDisk || String(remote.updatedAt) > String(mem.updatedAt))) mem = Object.assign(fresh(), remote);
     }
-  } catch (_) {}
+    remoteLoaded = true;
+  } catch (_) { const t = setTimeout(init, 30e3); if (t.unref) t.unref(); }
 }
 
 // ---------- learning ----------

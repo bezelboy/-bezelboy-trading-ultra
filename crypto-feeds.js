@@ -241,6 +241,31 @@ async function getCryptoLivePrice(opts) {
 }
 
 // Asks every exchange at once and reports what each one says, for the /api/feeds-check page.
+// Price for Kalshi BTC calls: the average of Bitstamp, Coinbase and Kraken right now (all three feed the CF Benchmarks
+// index Kalshi settles on). A quote more than 0.15% from the middle one is dropped. Needs at least two, else null.
+async function getCompositePrice(opts) {
+  const { symbol, fetchImpl = fetch, now = Date.now, timeoutMs = 3000 } = opts;
+  const parsed = parseSymbol(symbol);
+  if (!parsed) return null;
+  const get = url => getJson(url, fetchImpl);
+  const got = (await Promise.all(["bitstamp", "coinbase", "kraken"].map(async name => {
+    let timer;
+    try {
+      const price = await Promise.race([
+        SOURCES[name].price(parsed.base, get, now()),
+        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("slow")), timeoutMs); })
+      ]);
+      return { name: SOURCES[name].label, price };
+    } catch (_) { return null; } finally { clearTimeout(timer); }
+  }))).filter(Boolean);
+  if (got.length < 2) return null;
+  const sorted = got.map(x => x.price).sort((a, b) => a - b);
+  const mid = sorted.length % 2 ? sorted[(sorted.length - 1) / 2] : (sorted[0] + sorted[1]) / 2;
+  const used = got.filter(x => Math.abs(x.price - mid) / mid <= 0.0015);
+  if (used.length < 2) return null;
+  return { price: +(used.reduce((a, x) => a + x.price, 0) / used.length).toFixed(2), sources: used.map(x => x.name) };
+}
+
 async function feedsReport(opts) {
   const { symbol, interval = "5min", preferred = null, fetchImpl = fetch, now = Date.now } = opts;
   const parsed = parseSymbol(symbol);
@@ -271,4 +296,4 @@ async function feedsReport(opts) {
   }));
 }
 
-module.exports = { getCryptoCandles, getCryptoLivePrice, feedsReport, preferredFrom, order, _resample: resample, _down: down };
+module.exports = { getCompositePrice, getCryptoCandles, getCryptoLivePrice, feedsReport, preferredFrom, order, _resample: resample, _down: down };

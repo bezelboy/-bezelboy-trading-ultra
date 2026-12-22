@@ -8,7 +8,6 @@
 // distance-to-target:
 //   - momentum over the last 1, 5, 15 and 60 minutes (and how it matters more with more time left)
 //   - RSI (1-minute), volatility rising or falling, where price sits in its last-hour range, the last-hour trend slope
-//   - how fast price is moving toward or away from the target vs the time left
 // It is tested walk-forward: trained on the older 70% of windows and scored on the newest 30% it never saw. Its
 // pattern adjustments are used ONLY if they are clearly better than plain distance math on those unseen windows
 // (better probabilities, by at least 2 standard errors, window by window); otherwise it says so and adds nothing, so it
@@ -29,13 +28,53 @@ const normCdf = x => 0.5 * (1 + erf(x / Math.SQRT2));
 
 const MIN = 60e3, WIN = 15 * MIN;
 const NAMES = ["momentum1m", "momentum5m", "momentum15m", "momentum60m", "momentum5mTimesTimeLeft", "momentum15mTimesTimeLeft",
-  "rsi1m", "volatilityRising", "rangePosition1h", "trendSlope1h", "speedVsTimeLeft"];
+  "rsi1m", "volatilityRising", "rangePosition1h", "trendSlope1h"];
 
 const avg4 = c => (c.o + c.h + c.l + c.c) / 4;
 function stdev(a) {
   if (a.length < 2) return null;
   const m = a.reduce((x, y) => x + y, 0) / a.length;
   return Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / (a.length - 1));
+}
+
+// Different ways to measure how much BTC is moving per minute, from the last 60 one-minute returns.
+function volatilities(rets) {
+  const s60 = stdev(rets), s30 = stdev(rets.slice(-30)), s15 = stdev(rets.slice(-15));
+  let v = 0, w = 0;
+  rets.forEach((x, i) => { const k = Math.pow(0.94, rets.length - 1 - i); v += k * x * x; w += k; });
+  return { flat60: s60, flat30: s30, mix15and60: Math.sqrt((s60 * s60 + s15 * s15) / 2), recentWeighted: Math.sqrt(v / w) };
+}
+const SCALES = [0.6, 0.7, 0.8, 0.9, 1, 1.1, 1.25];
+
+// Picks the volatility measure and scale that gave the most accurate chances on the older windows, and adopts it only if
+// it is clearly better (2 standard errors) on newer windows it never saw. Changes the size of the %, not UP vs DOWN.
+function tuneVolatility(trainS, testS) {
+  const loss = (s, name, k) => {
+    const sd = s.vols[name] || s.vols.flat60;
+    const p = clamp(normCdf(k * s.lr / (sd * Math.sqrt(s.te))), 0.01, 0.99);
+    return s.y ? -Math.log(p) : -Math.log(1 - p);
+  };
+  let best = { name: "flat60", k: 1, l: Infinity };
+  for (const name of Object.keys(trainS[0].vols)) for (const k of SCALES) {
+    const l = trainS.reduce((a, s) => a + loss(s, name, k), 0) / trainS.length;
+    if (l < best.l) best = { name, k, l };
+  }
+  const per = new Map();
+  for (const s of testS) per.set(s.w, (per.get(s.w) || 0) + loss(s, "flat60", 1) - loss(s, best.name, best.k));
+  const d = [...per.values()], n = d.length, md = d.reduce((a, b) => a + b, 0) / (n || 1);
+  const sd = n > 1 ? Math.sqrt(d.reduce((a, b) => a + (b - md) ** 2, 0) / (n - 1)) : 0;
+  const t = sd > 0 ? md / (sd / Math.sqrt(n)) : 0;
+  return { name: best.name, scale: best.k, used: t >= 2 && !(best.name === "flat60" && best.k === 1), strength: +t.toFixed(2) };
+}
+
+// The proven volatility setting applied to live candles, or null to keep the plain 60-minute measure.
+function tunedSigma(closes) {
+  const v = model && model.vol;
+  if (!v || !v.used || closes.length < 61) return null;
+  const rets = [];
+  for (let i = closes.length - 60; i < closes.length; i++) rets.push(Math.log(closes[i] / closes[i - 1]));
+  const s = volatilities(rets)[v.name];
+  return s > 0 ? { sigma: s / v.scale, name: v.name, scale: v.scale } : null;
 }
 
 // Features at the moment price = closes[closes.length-1], from the last 61+ one-minute closes.
@@ -57,17 +96,15 @@ function featuresAt(closes, price, target, minutesLeft) {
   last60.forEach((c, i) => { const y = Math.log(c); sx += i; sy += y; sxy += i * y; sxx += i * i; });
   const slope = (60 * sxy - sx * sy) / (60 * sxx - sx * sx);
   const m5 = mom(5), m15 = mom(15);
-  const toward = Math.sign(-z) * m5; // moving toward the target (+) or away (-), relative to distance
   const f = {
     momentum1m: mom(1), momentum5m: m5, momentum15m: m15, momentum60m: mom(60),
     momentum5mTimesTimeLeft: m5 * Math.sqrt(tl), momentum15mTimesTimeLeft: m15 * Math.sqrt(tl),
     rsi1m: (rsi - 0.5) * 2,
     volatilityRising: clamp(s15 / s60 - 1, -1, 1),
     rangePosition1h: hi > lo ? (price - lo) / (hi - lo) - 0.5 : 0,
-    trendSlope1h: clamp(slope / s60, -1, 1),
-    speedVsTimeLeft: clamp(toward * Math.sqrt(tl) * Math.sign(-z || 1), -1, 1)
+    trendSlope1h: clamp(slope / s60, -1, 1)
   };
-  return { f, z, anchor: normCdf(z), sigma: s60 };
+  return { f, z, anchor: normCdf(z), sigma: s60, vols: volatilities(rets), lr: Math.log(price / target), te: tEff };
 }
 
 // Rebuilds past windows from candles: [{ t (open time ms), o, h, l, c }] sorted by time.
@@ -85,7 +122,7 @@ function buildSamples(cs) {
       if (k == null || k < 61) continue;
       const closes = cs.slice(k - 61, k + 1).map(c => c.c);
       const ft = featuresAt(closes, cs[k].c, target, 14 - m);
-      if (ft) out.push({ x: NAMES.map(nm => ft.f[nm]), off: logit(ft.anchor), y, w: cs[i0].t });
+      if (ft) out.push({ x: NAMES.map(nm => ft.f[nm]), off: logit(ft.anchor), y, w: cs[i0].t, vols: ft.vols, lr: ft.lr, te: ft.te });
     }
   }
   return out;
@@ -151,7 +188,7 @@ async function train(deps) {
     const beats = test.improvementStrength >= 2;
     const wAll = beats ? fit(samples) : new Array(NAMES.length).fill(0);
     model = {
-      w: wAll, beatsDistanceMath: beats, trainedAt: new Date().toISOString(), candles: cs.length, source,
+      w: wAll, vol: tuneVolatility(trainS, testS), beatsDistanceMath: beats, trainedAt: new Date().toISOString(), candles: cs.length, source,
       windows: windows.length, unseenTest: { windows: windows.filter(x => x >= cut).length, ...test }
     };
     return model;
@@ -165,7 +202,7 @@ async function evaluate({ deps, price, target, minutesLeft }) {
     if (!model) await Promise.race([train(deps), new Promise(res => setTimeout(res, 8000))]);
     else if (Date.now() - Date.parse(model.trainedAt) > 60 * MIN) train(deps);   // refresh in the background
     const cs = await deps.getCandles("BTC/USD", "1min");
-    const closes = (cs || []).map(c => c.c).filter(v => v > 0);
+    const closes = (cs || []).filter(c => !c.t || c.t + MIN <= Date.now()).map(c => c.c).filter(v => v > 0);
     if (closes.length < 61) return { available: false, reason: "Not enough 1-minute BTC history right now." };
     const ft = featuresAt(closes.concat([price]), price, target, minutesLeft);
     if (!ft) return { available: false, reason: "Could not read BTC's recent moves." };
@@ -182,4 +219,4 @@ async function evaluate({ deps, price, target, minutesLeft }) {
 }
 
 function status() { return model; }
-module.exports = { train, evaluate, status, _featuresAt: featuresAt, _buildSamples: buildSamples };
+module.exports = { train, evaluate, status, tunedSigma, _featuresAt: featuresAt, _buildSamples: buildSamples };

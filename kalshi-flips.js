@@ -47,27 +47,30 @@ async function kget(p) {
 // ---------- storage ----------
 try { const j = JSON.parse(fs.readFileSync(FILE, "utf8")); if (j && j.rounds) rounds = j.rounds; } catch (_) {}
 let saveTimer = null;
+let remoteLoaded = !(UP_URL && UP_TOKEN);
 function save() {
   const list = Object.values(rounds).sort((a, b) => b.closeTime.localeCompare(a.closeTime)).slice(0, KEEP);
   rounds = Object.fromEntries(list.map(r => [r.ticker, r]));
   const body = JSON.stringify({ rounds });
   try { fs.writeFileSync(FILE, body); } catch (_) {}
-  if (!UP_URL || !UP_TOKEN) return;
+  if (!UP_URL || !UP_TOKEN || !remoteLoaded) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     try { await fetch(`${UP_URL}/set/${UP_KEY}`, { method: "POST", headers: { Authorization: `Bearer ${UP_TOKEN}` }, body }); } catch (_) {}
   }, 2000);
 }
 async function loadRemote() {
-  if (!UP_URL || !UP_TOKEN) return;
+  if (remoteLoaded) return;
   try {
     const r = await fetch(`${UP_URL}/get/${UP_KEY}`, { headers: { Authorization: `Bearer ${UP_TOKEN}` } });
     const j = await r.json();
+    if (!r.ok || !j || j.error) throw new Error("storage read failed");
     if (j && typeof j.result === "string") {
       const remote = JSON.parse(j.result);
-      if (remote && remote.rounds) for (const [k, v] of Object.entries(remote.rounds)) if (!rounds[k]) rounds[k] = v;
+      if (remote && remote.rounds) for (const [k, v] of Object.entries(remote.rounds)) if (!rounds[k] || (!rounds[k].winner && v.winner)) rounds[k] = v;
     }
-  } catch (_) {}
+    remoteLoaded = true;
+  } catch (_) { const t = setTimeout(loadRemote, 30e3); if (t.unref) t.unref(); }
 }
 
 // ---------- rounds ----------
@@ -120,11 +123,15 @@ async function poll() {
       // minute data once it finishes.
       if (!rounds[m.ticker]) rounds[m.ticker] = blankRound(m, Date.now() - Date.parse(m.open_time) < 60e3 ? "live" : "partial");
       const r = rounds[m.ticker];
+      // Server slept during the round: moves were missed, so rebuild it from minute data later.
+      if (r.source === "live" && r.lastSeen && Date.now() - r.lastSeen > 60e3) r.source = "partial";
+      r.lastSeen = Date.now();
       if (r.source === "live" || r.source === "partial") countLive(r, upPct, downPct);
       live = { ticker: m.ticker, target: m.floor_strike ?? null, closeTime: m.close_time, upPct, downPct, readAt: new Date().toISOString() };
     }
     // settle any finished rounds still waiting for a result
     const finished = Object.values(rounds).filter(r => !r.winner && Date.parse(r.closeTime) < Date.now());
+    for (const r of finished) if (r.source === "live" && r.lastSeen && Date.parse(r.closeTime) - r.lastSeen > 60e3) r.source = "partial";
     if (finished.some(r => r.source === "partial")) backfill(1);
     const waiting = finished.filter(r => r.source === "live");
     for (const r of waiting.slice(0, 4)) {
@@ -232,6 +239,15 @@ async function snapshot() {
   return report();
 }
 
+// Kalshi's official final price for a settled round (the number it settled on), or null.
+async function settlementValue(ticker) {
+  try {
+    const m = (await kget(`/markets/${encodeURIComponent(ticker)}`)).market || {};
+    const v = Number(String(m.expiration_value ?? "").replace(/[$,]/g, ""));
+    return (m.result === "yes" || m.result === "no") && v > 0 ? v : null;
+  } catch (_) { return null; }
+}
+
 // Which side won a round (UP / DOWN), or null if not settled yet. Used by kalshi-learn.js.
 async function roundResult(ticker) {
   const r = rounds[ticker];
@@ -257,4 +273,7 @@ function register(app) {
   });
 }
 
-module.exports = { register, snapshot, roundResult };
+// The open round as of the last few seconds, or null.
+function current() { return live && Date.now() - Date.parse(live.readAt) < 20e3 ? live : null; }
+
+module.exports = { register, snapshot, roundResult, settlementValue, current };

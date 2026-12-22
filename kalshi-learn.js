@@ -2,12 +2,8 @@
 // kalshi-learn.js - learns from every BTC/USD prediction graded against the Kalshi BTC 15-min round it was made in.
 //
 // It never changes the bot's internal model, scoreboard log, reversal chance or existing learned memory.
-// USING WHAT IT LEARNED (only for BTC/USD while a Kalshi round is open): the learned call replaces the model's call ONLY
-// when it has PROVEN it is better on real Kalshi results: over its last 200 graded calls (at least 100), each one made
-// before it learned from that round, the learned lean was right more often than the model's own call on the same
-// rounds, with 95% confidence (Wilson lower bound above the model's rate and above 50%), AND it leans at least 55/45
-// this round. If its record slips, it switches itself back off and the model's call is used again. So it can only
-// take over when it is measurably better.
+// The learned lean never replaces the bot's main call, which answers a different question (above the current price
+// after the chosen timeframe). It can affect the Kalshi call, only after proving better than the target call.
 //
 // For every prediction made while a Kalshi round is open it remembers (forever):
 //   - the call, confidence, BTC price, Kalshi target, Up % / Down % at that moment, time left in the round,
@@ -42,8 +38,7 @@
 // It does NOT follow the Kalshi crowd price (what's higher on Kalshi is not an input; it is only shown next to the
 // verdict for comparison). Own right / wrong record and %, and its real record at each confidence level.
 // CROSS-SHARING: the same inputs (outside data, learned memory, history model, tree model, market state, flips) also
-// feed the Kalshi learned lean, which can take over the main UP/DOWN call once it has PROVEN it is better (see gate).
-// It does not change any other call.
+// feed the Kalshi learned lean (see gate). Kalshi's Up / Down percentage is not an input to either.
 //
 // Storage: kalshi-learning.json on disk + Upstash (same UPSTASH_REDIS_REST_URL / TOKEN), records saved in chunks of
 // 500 so every result can be kept.
@@ -77,11 +72,12 @@ try { const j = JSON.parse(fs.readFileSync(FILE, "utf8")); if (j && j.version ==
 // ---------- storage ----------
 const dirtyChunks = new Set();
 let saveTimer = null;
+let remoteLoaded = !(UP_URL && UP_TOKEN);   // never upload before the saved copy has been read
 function save(changedIndex) {
   S.updatedAt = new Date().toISOString();
   if (changedIndex != null) dirtyChunks.add(Math.floor(changedIndex / CHUNK));
   try { fs.writeFileSync(FILE, JSON.stringify(S)); } catch (_) {}
-  if (!UP_URL || !UP_TOKEN) return;
+  if (!UP_URL || !UP_TOKEN || !remoteLoaded) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
     const set = (k, v) => fetch(`${UP_URL}/set/${k}`, { method: "POST", headers: { Authorization: `Bearer ${UP_TOKEN}` }, body: JSON.stringify(v) });
@@ -96,21 +92,35 @@ function save(changedIndex) {
   }, 2000);
 }
 async function init() {
-  if (!UP_URL || !UP_TOKEN) return;
+  if (remoteLoaded) return;
   const get = async k => {
     const r = await fetch(`${UP_URL}/get/${k}`, { headers: { Authorization: `Bearer ${UP_TOKEN}` } });
     const j = await r.json();
-    return j && typeof j.result === "string" ? JSON.parse(j.result) : null;
+    if (!r.ok || !j || j.error) throw new Error("storage read failed");
+    return typeof j.result === "string" ? JSON.parse(j.result) : null;
   };
   try {
     const meta = await get(KEY + "_meta");
-    if (!meta || meta.version !== 1 || String(meta.updatedAt) <= String(S.updatedAt)) return;
-    const records = [];
-    for (let c = 0; c * CHUNK < meta.recordCount; c++) records.push(...((await get(`${KEY}_records_${c}`)) || []));
-    delete meta.recordCount;
-    S = Object.assign(fresh(), meta, { records });
-    try { fs.writeFileSync(FILE, JSON.stringify(S)); } catch (_) {}
-  } catch (_) {}
+    if (meta && meta.version === 1) {
+      const records = [];
+      for (let c = 0; c * CHUNK < meta.recordCount; c++) {
+        const part = await get(`${KEY}_records_${c}`);
+        if (!part) throw new Error("saved records are incomplete");
+        records.push(...part);
+      }
+      delete meta.recordCount;
+      const have = new Set(records.map(x => x.id));
+      const added = S.records.filter(x => !have.has(x.id));
+      const all = records.concat(added);
+      // A restarted server starts empty (no updatedAt), so the saved copy always wins then.
+      S = !S.updatedAt || String(meta.updatedAt) >= String(S.updatedAt)
+        ? Object.assign(fresh(), meta, { records: all }) : Object.assign(S, { records: all });
+      added.forEach((_, i) => dirtyChunks.add(Math.floor((records.length + i) / CHUNK)));
+      try { fs.writeFileSync(FILE, JSON.stringify(S)); } catch (_) {}
+    }
+    remoteLoaded = true;
+    if (dirtyChunks.size) save();
+  } catch (_) { const t = setTimeout(init, 30e3); if (t.unref) t.unref(); }
 }
 
 // ---------- Kalshi target call ----------
@@ -122,8 +132,93 @@ function erf(x) {
 const normCdf = x => 0.5 * (1 + erf(x / Math.SQRT2));
 const money = v => "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
+// Prices seen during a round's final minute. Kalshi settles on that minute's average, so these are already "in".
+const finalTicks = new Map();
+function addTick(closeTime, price, at = Date.now(), ticker = null) {
+  const close = Date.parse(closeTime);
+  if (!(price > 0) || at < close - 60e3 || at > close) return;
+  const list = finalTicks.get(closeTime) || [];
+  list.push({ at, price });
+  finalTicks.set(closeTime, list);
+  if (ticker) gapPending.set(ticker, closeTime);
+  for (const k of finalTicks.keys()) if (Date.parse(k) < at - 3600e3) finalTicks.delete(k);
+}
+// ---------- matching Kalshi's price ----------
+// After each round: Kalshi's official settlement number minus our average over the same final minute. If that gap is
+// steady (at least GAP_MIN rounds, and removing the typical gap of the rounds before would have made our price clearly
+// closer), it is added to our price. Otherwise nothing is changed.
+const gapPending = new Map();
+const GAP_MIN = 30, GAP_KEEP = 200;
+const median = a => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+function priceGap() {
+  const g = (S.gaps || []).map(x => x.gap), n = g.length;
+  const out = { rounds: n, needed: GAP_MIN, typicalGapDollars: n ? +median(g).toFixed(2) : null, offset: 0, used: false };
+  if (n < GAP_MIN) return out;
+  let before = 0, after = 0;
+  for (let i = 10; i < n; i++) { before += Math.abs(g[i]); after += Math.abs(g[i] - median(g.slice(0, i))); }
+  if (after <= before * 0.9) { out.used = true; out.offset = out.typicalGapDollars; }
+  return out;
+}
+const offsetFor = price => { const o = priceGap().offset; return Math.abs(o) <= price * 0.001 ? o : 0; };
+async function measureGaps(now = Date.now()) {
+  const flips = require("./kalshi-flips");
+  for (const [ticker, closeTime] of [...gapPending]) {
+    const close = Date.parse(closeTime);
+    if (now <= close) continue;
+    const list = finalTicks.get(closeTime) || [];
+    const covered = list.length >= 8 && list[0].at <= close - 45e3 && list[list.length - 1].at >= close - 15e3;
+    if (!covered || now - close > 1800e3) { gapPending.delete(ticker); continue; }
+    const official = await flips.settlementValue(ticker);
+    if (official == null) continue;
+    gapPending.delete(ticker);
+    const ours = list.reduce((a, t) => a + t.price, 0) / list.length;
+    if (Math.abs(official - ours) > ours * 0.003) continue;          // not the same kind of number
+    S.gaps = (S.gaps || []).concat({ ticker, gap: +(official - ours).toFixed(2) }).slice(-GAP_KEEP);
+    save();
+  }
+}
+
+// ---------- money and strong calls (scoring only, never an input) ----------
+const CALLS = {
+  allIn: x => ({ dir: x.allInDirection, chance: x.allInUpPct == null ? null : Math.max(x.allInUpPct, 100 - x.allInUpPct), o: x.allInOutcome }),
+  kalshi: x => ({ dir: x.kalshiCallDirection, chance: x.kalshiCallChancePct, o: x.kalshiCallOutcome })
+};
+// One contract per automatic call, bought at Kalshi's price when the call was made, fee rounded up to the next cent.
+function moneyRecord(kind) {
+  let calls = 0, wins = 0, cents = 0, paid = 0;
+  for (const x of S.records) {
+    const v = CALLS[kind](x), cost = v.dir === "UP" ? x.upPct : x.downPct;
+    if (!x.auto || !v.o || !(cost > 0 && cost < 100)) continue;
+    const fee = Math.ceil(7 * (cost / 100) * (1 - cost / 100) - 1e-9);
+    calls++; paid += cost + fee;
+    if (v.o === "WIN") { wins++; cents += 100 - cost - fee; } else cents -= cost + fee;
+  }
+  return { calls, winRatePct: calls ? r1((wins / calls) * 100) : null, profitDollars: calls ? +(cents / 100).toFixed(2) : null,
+    spentDollars: calls ? +(paid / 100).toFixed(2) : null };
+}
+const STRONG_PCT = 70;
+function strongRecord(kind, auto) {
+  const d = S.records.map(x => ({ ...CALLS[kind](x), auto: !!x.auto })).filter(v => v.auto === auto && v.o && v.chance >= STRONG_PCT);
+  const wins = d.filter(v => v.o === "WIN").length;
+  return { graded: d.length, wins, losses: d.length - wins, winRatePct: d.length ? r1((wins / d.length) * 100) : null };
+}
+
+// Chance the final-minute average ends at or above the target, when part of that minute has already happened.
+// null if we were not watching from the start of the minute.
+function finalMinuteChance(closeTime, price, target, sigma, now) {
+  const close = Date.parse(closeTime), start = close - 60e3;
+  const list = (finalTicks.get(closeTime) || []).filter(t => t.at <= now);
+  if (now <= start || list.length < 3 || list[0].at > start + 15e3 || now - list[list.length - 1].at > 15e3) return null;
+  const done = clamp((now - start) / 60e3, 0, 0.97), seen = list.reduce((a, t) => a + t.price, 0) / list.length + offsetFor(price);
+  const needed = (target - done * seen) / (1 - done);       // what the rest of the minute has to average
+  if (!(needed > 0)) return { p: 1, seen, donePct: Math.round(done * 100) };
+  // never tighter than 0.01%: the exchange prices can differ from Kalshi's index by a few dollars
+  const spread = Math.max(sigma * Math.sqrt((1 - done) / 3), 0.0001 / (1 - done));
+  return { p: normCdf(Math.log(price / needed) / spread), seen, donePct: Math.round(done * 100) };
+}
+
 // Chance BTC finishes at or above Kalshi's target. Never throws; returns { available:false, reason } if it can't tell.
-async function targetCall({ deps, symbol, price, L, now }) {
+async function targetCall({ deps, symbol, price, L, now, priceFrom, offset }) {
   try {
     if (!L || L.target == null || !price || !L.closeTime) return { available: false, reason: "Kalshi did not give a target price for this round." };
     const target = Number(L.target), minutesLeft = (Date.parse(L.closeTime) - now) / 60e3;
@@ -131,7 +226,7 @@ async function targetCall({ deps, symbol, price, L, now }) {
     let sigma = null;
     try {
       const cs = await deps.getCandles(symbol, "1min");
-      const c = (cs || []).slice(-61).map(x => x.c).filter(v => v > 0);
+      const c = (cs || []).filter(x => !x.t || x.t + 60e3 <= now).slice(-61).map(x => x.c).filter(v => v > 0);
       const rets = [];
       for (let i = 1; i < c.length; i++) rets.push(Math.log(c[i] / c[i - 1]));
       if (rets.length >= 20) {
@@ -139,12 +234,19 @@ async function targetCall({ deps, symbol, price, L, now }) {
         sigma = Math.sqrt(rets.reduce((a, b) => a + (b - m) ** 2, 0) / (rets.length - 1));
       }
     } catch (_) {}
+    let tuned = null;
+    try {
+      const closes = (await deps.getCandles(symbol, "1min") || []).filter(x => !x.t || x.t + 60e3 <= now).map(x => x.c).filter(v => v > 0);
+      tuned = require("./kalshi-brain").tunedSigma(closes);
+      if (tuned && sigma) sigma = tuned.sigma;
+    } catch (_) {}
     if (!sigma) return { available: false, reason: "Could not read BTC's 1-minute moves right now, so the chance vs the target was not worked out." };
     // Kalshi settles on the average of the last 60 seconds: that average moves a little less than the final tick.
     const tEff = Math.max(minutesLeft - 2 / 3, 1 / 3);
     const spread = sigma * Math.sqrt(tEff);
     const z = Math.log(price / target) / spread;
-    const pUp = normCdf(z);
+    const last = minutesLeft < 1 ? finalMinuteChance(L.closeTime, price - (offset || 0), target, sigma, now) : null;
+    const pUp = clamp(last ? last.p : normCdf(z), 0.01, 0.99);   // nothing is certain
     const direction = pUp >= 0.5 ? "UP" : "DOWN";
     const distance = price - target, typicalMove = price * spread;
     return {
@@ -152,8 +254,10 @@ async function targetCall({ deps, symbol, price, L, now }) {
       typicalMoveDollars: +typicalMove.toFixed(2), z: +z.toFixed(3),
       chanceUpPct: r1(pUp * 100), direction, chancePct: r1(Math.max(pUp, 1 - pUp) * 100),
       explain: `BTC is ${money(Math.abs(distance))} ${distance >= 0 ? "above" : "below"} the ${money(target)} target with ${r1(minutesLeft)} min left. ` +
-        `BTC's typical move over that time right now is about ${money(typicalMove)}, so the chance it finishes ${direction === "UP" ? "at or above" : "below"} the target is ${r1(Math.max(pUp, 1 - pUp) * 100)}%.`,
-      note: "Uses the bot's exchange price; Kalshi settles on the CF Benchmarks index, which can differ by a few dollars."
+        `BTC's typical move over that time right now is about ${money(typicalMove)}, so the chance it finishes ${direction === "UP" ? "at or above" : "below"} the target is ${r1(Math.max(pUp, 1 - pUp) * 100)}%.` +
+        (last ? ` Final minute: ${last.donePct}% of it is already in, averaging ${money(last.seen)}.` : "") +
+        (tuned ? " The size of this % uses a volatility setting that tested better on past BTC rounds." : ""),
+      note: (priceFrom ? `Price is the average of ${priceFrom.join(", ")}` : "Price is from one exchange") + (offset ? `, adjusted by ${offset > 0 ? "+" : "-"}${money(Math.abs(offset))} to match Kalshi's past settlement numbers` : "") + "; Kalshi settles on the CF Benchmarks index, which can still differ by a few dollars."
     };
   } catch (_) { return { available: false, reason: "Target chance unavailable." }; }
 }
@@ -175,7 +279,6 @@ function features(rec) {
     bias: 1,
     botCall: bot,
     botConfidence: Number.isFinite(rec.pUp) ? (rec.pUp - 0.5) * 2 : 0,
-    kalshiPrice: rec.upPct != null ? (rec.upPct - 50) / 50 : 0,
     timeLeft: rec.minutesLeft != null ? clamp(rec.minutesLeft / 15, 0, 1) * bot : 0,
     dropsSoFar: clamp(((rec.upDipsSoFar || 0) - (rec.downDipsSoFar || 0)) / 3, -1, 1),
     reversalChance: rec.reversalPct != null ? bot * (50 - rec.reversalPct) / 50 : 0,
@@ -255,16 +358,15 @@ const AI_LR = 0.03, AI_L2 = 0.01;
 const logit = p => { const q = clamp(p, 0.001, 0.999); return Math.log(q / (1 - q)); };
 function allInFeatures(rec) {
   const f = features(rec);      // everything the Kalshi learner tracks (strategies, flips, counts, outside data, ...)
-  delete f.kalshiPrice; delete f.targetDistance; delete f.targetChance; delete f.historyPattern; // no crowd-following; distance and history are layers 1-2
+  delete f.targetDistance; delete f.targetChance; delete f.historyPattern; // no crowd-following; distance and history are layers 1-2
   const bot = rec.direction === "UP" ? 1 : -1;
   const tl = rec.minutesLeft != null ? clamp(rec.minutesLeft / 15, 0, 1) : 0.5;
   f.modelCallTimesTimeLeft = (Number.isFinite(rec.pUp) ? (rec.pUp - 0.5) * 2 : 0) * Math.sqrt(tl);
   return f;
 }
-// Starting point: the target math; if it is unavailable, the Kalshi crowd price; else 50/50.
+// Starting point: the target math only. (No verdict is made without it.)
 function allInAnchor(rec) {
   if (Number.isFinite(rec.targetUpPct)) return { p: rec.targetUpPct / 100, from: "target math" };
-  if (Number.isFinite(rec.upPct)) return { p: rec.upPct / 100, from: "Kalshi price" };
   return { p: 0.5, from: "50/50" };
 }
 const allInOffset = rec => logit(allInAnchor(rec).p) + (Number.isFinite(rec.histZ) ? rec.histZ : 0) + (Number.isFinite(rec.modelPriorZ) ? rec.modelPriorZ : 0);
@@ -307,14 +409,12 @@ function allInVerdict(rec, target, brain, prior, L) {
     if (Math.abs(c) > 0.02) contrib.push({ input: k, pushPts: r1((sig(z3 + c) - sig(z3)) * 100) });
   }
   const proof = liveLearningProof(), shadowUp = sig(z);
-  const pUp = proof.proven ? shadowUp : sig(z3), direction = pUp >= 0.5 ? "UP" : "DOWN";
+  const pUp = clamp(proof.proven ? shadowUp : sig(z3), 0.01, 0.99), direction = pUp >= 0.5 ? "UP" : "DOWN";
   contrib.sort((x, y) => Math.abs(y.pushPts) - Math.abs(x.pushPts));
   const n = S.records.filter(x => x.allInOutcome).length;
   const pts = (from, to) => r1((sig(to) - sig(from)) * 100);
   const steps = [
-    { step: "BTC price vs target", detail: a.from === "target math"
-        ? `${r1(a.p * 100)}% Up from the bot's own math: real BTC price vs the target, minutes left and BTC's real volatility (not Kalshi's odds)`
-        : `${r1(a.p * 100)}% Up (${a.from}; the bot's own target math was unavailable this time)` },
+    { step: "BTC price vs target", detail: `${r1(a.p * 100)}% Up from the bot's own math: real BTC price vs the target, minutes left and BTC's real volatility (not Kalshi's odds)` },
     brain && brain.available && brain.model
       ? { step: "History pattern model", detail: brain.model.beatsDistanceMath
           ? `${pts(z1, z2) >= 0 ? "+" : ""}${pts(z1, z2)} pts toward Up (tested on ${brain.model.unseenTest.windows} past windows it never saw: right ${brain.model.unseenTest.rightPct}% vs distance math ${brain.model.unseenTest.distanceMathRightPct}%)`
@@ -353,8 +453,12 @@ function learnAllIn(rec) {
     S.allInWeights[k] = clamp(wk - AI_LR * (err * v + AI_L2 * wk), -3, 3);
   }
 }
-function allInRecord() {
-  const d = S.records.filter(x => x.allInOutcome);
+function tallyOf(list, key) {
+  const d = list.filter(x => x[key]), right = d.filter(x => x[key] === "WIN").length;
+  return { graded: d.length, wins: right, losses: d.length - right, winRatePct: d.length ? r1((right / d.length) * 100) : null };
+}
+function allInRecord(auto) {
+  const d = S.records.filter(x => x.allInOutcome && !!x.auto === !!auto);
   const right = d.filter(x => x.allInOutcome === "WIN").length;
   const last = d.slice(-100), lr = last.filter(x => x.allInOutcome === "WIN").length;
   return { graded: d.length, right, wrong: d.length - right, rightPct: d.length ? r1((right / d.length) * 100) : null,
@@ -363,25 +467,25 @@ function allInRecord() {
 
 // ---------- recording ----------
 // Called right after a BTC/USD prediction. Never throws into the prediction.
-function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy, tc, kalshiCall, allIn, allInLayers }) {
+function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy, tc, kalshiCall, allIn, allInLayers, auto }) {
   try {
     const L = kalshi && kalshi.live;
     if (!L || !L.ticker) return null;
-    const dup = S.records.find(x => x.ticker === L.ticker && x.interval === interval && now - x.askedAt < 60e3);
+    const dup = S.records.find(x => x.ticker === L.ticker && x.interval === interval && !!x.auto === !!auto && now - x.askedAt < 60e3);
     const rec = dup || {
-      id: now, askedAt: now, interval, direction,
+      id: now, askedAt: now, interval, direction, auto: !!auto,
       ticker: L.ticker, closeTime: L.closeTime, kalshiTarget: L.target,
       upPct: L.upPct, downPct: L.downPct,
       minutesLeft: L.closeTime ? r1((Date.parse(L.closeTime) - now) / 60e3) : null,
       upDipsSoFar: L.upTimesDroppedTo30to40SoFar || 0, downDipsSoFar: L.downTimesDroppedTo30to40SoFar || 0,
-      btcPrice: r.price, pUp: +r.p.toFixed(4), confidence: +r.confidence.toFixed(4),
+      btcPrice: tc && tc.available ? tc.price : r.price, pUp: +r.p.toFixed(4), confidence: +r.confidence.toFixed(4),
       strategies: (r.strategies || []).map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0, why: s.why || s.detail || null })),
       reversalPct: r.rev && r.rev.info ? r.rev.info.chancePct : null,
       reversalFactors: r.rev && r.rev.info && r.rev.info.factors ? r.rev.info.factors.map(x => ({ name: x.name, effectPoints: x.effectPoints, detail: x.detail })) : [],
       finalDirection: finalDirection || direction, decidedBy: decidedBy || "model",
       targetDirection: tc && tc.available ? tc.direction : null, targetUpPct: tc && tc.available ? tc.chanceUpPct : null,
       targetZ: tc && tc.available ? tc.z : null, minutesLeftExact: tc && tc.available ? tc.minutesLeft : null,
-      kalshiCallDirection: kalshiCall ? kalshiCall.direction : (finalDirection || direction), kalshiCallBy: kalshiCall ? kalshiCall.by : (decidedBy || "model"),
+      kalshiCallDirection: kalshiCall ? kalshiCall.direction : null, kalshiCallBy: kalshiCall ? kalshiCall.by : null,
       kalshiCallChancePct: kalshiCall ? kalshiCall.chancePct : null,
       targetOutcome: null, kalshiCallOutcome: null,
       flipHist: flipHistFrom(kalshi),
@@ -410,8 +514,9 @@ function wilsonLow(k, n, z = 1.96) {
 }
 // baseline "model": learned lean vs the model's own call. baseline "target": learned lean vs the Kalshi target call.
 function gate(baseline = "model") {
+  const seen = new Set();                                   // several taps in one round count as one round
   const judged = S.records.filter(x => x.winner && x.learnedLeanUpPct != null && x.learnedFromAtTheTime >= GATE_TRAINED_AFTER &&
-    (baseline !== "target" || x.targetDirection)).slice(-GATE_WINDOW);
+    (baseline !== "target" || x.targetDirection) && !seen.has(x.ticker) && seen.add(x.ticker)).slice(-GATE_WINDOW);
   const n = judged.length;
   const leanRight = judged.filter(x => (x.learnedLeanUpPct >= 50) === (x.winner === "UP")).length;
   const modelRight = judged.filter(x => (baseline === "target" ? x.targetDirection : x.direction) === x.winner).length;
@@ -424,6 +529,51 @@ function gate(baseline = "model") {
     learnedWorstCasePct: n ? r1(low * 100) : null
   };
 }
+// Edge = the bot's chance minus what that side costs on Kalshi now, minus the taker fee (0.07 x P x (1-P) per contract,
+// Kalshi's standard schedule; the real fee is rounded up per order). Only as good as the bot's chance is.
+function edgeFor(direction, chancePct, L) {
+  const cost = L ? (direction === "UP" ? L.upPct : L.downPct) : null;
+  if (!(cost > 0 && cost < 100) || !Number.isFinite(chancePct)) return null;
+  const fee = 7 * (cost / 100) * (1 - cost / 100);
+  return { side: direction, botPct: chancePct, costCents: cost, feeCents: r1(fee), edgeCents: r1(chancePct - cost - fee) };
+}
+
+// Did past calls near this confidence really win about that often? One graded call per round. Information only.
+const PROOF_ROUNDS = 100, PROOF_BAND_MIN = 20;
+// Time-left groups, matching the automatic calls at 10, 5 and 2 minutes left.
+const TIMES = [["8-15 min left", 8, 16], ["3.5-8 min left", 3.5, 8], ["1-3.5 min left", 1, 3.5], ["under 1 min left", 0, 1]];
+const timeGroup = m => TIMES.find(([, lo, hi]) => m >= lo && m < hi) || TIMES[0];
+const minutesOf = x => x.minutesLeftExact ?? x.minutesLeft;
+function bestTime() {
+  return TIMES.map(([label]) => {
+    const seen = new Set();
+    const done = S.records.filter(x => x.allInOutcome && Number.isFinite(minutesOf(x)) && timeGroup(minutesOf(x))[0] === label && !seen.has(x.ticker) && seen.add(x.ticker));
+    const right = done.filter(x => x.allInOutcome === "WIN").length;
+    return { label, rounds: done.length, rightPct: done.length ? r1((right / done.length) * 100) : null };
+  });
+}
+function proofFor(kind, chancePct, minutesLeft) {
+  const group = timeGroup(minutesLeft)[0];
+  const get = kind === "allIn"
+    ? x => ({ c: x.allInUpPct == null ? null : Math.max(x.allInUpPct, 100 - x.allInUpPct), o: x.allInOutcome })
+    : x => ({ c: x.kalshiCallChancePct, o: x.kalshiCallOutcome });
+  const seen = new Set(), done = [];
+  for (const x of S.records) {
+    const v = get(x);
+    if (!v.o || !Number.isFinite(v.c) || seen.has(x.ticker) || timeGroup(minutesOf(x))[0] !== group) continue;
+    seen.add(x.ticker); done.push(v);
+  }
+  if (done.length < PROOF_ROUNDS) return { status: "unproven", text: `Not proven yet: ${done.length} of ${PROOF_ROUNDS} rounds graded at ${group}.` };
+  const lo = Math.min(90, Math.floor(chancePct / 10) * 10), inBand = done.filter(v => v.c >= lo && v.c < (lo === 90 ? 101 : lo + 10));
+  if (inBand.length < PROOF_BAND_MIN) return { status: "unproven", text: `Only ${inBand.length} past calls near this level, not enough to check.` };
+  const won = inBand.filter(v => v.o === "WIN").length, said = inBand.reduce((a, v) => a + v.c, 0) / inBand.length;
+  const wonPct = (won / inBand.length) * 100;
+  // clearly below what was claimed (more than 2 standard errors) = not holding up
+  const se = Math.sqrt((said / 100) * (1 - said / 100) / inBand.length) * 100;
+  const ok = wonPct >= said - 2 * se;
+  return { status: ok ? "holding" : "failing", text: `${ok ? "Holding up" : "NOT holding up"}: calls here said about ${r1(said)}% and won ${r1(wonPct)}% (${inBand.length} rounds).` };
+}
+
 // Decides the final call for this Kalshi round. Model call unless the learned call has proven better (see top).
 function decide({ r, interval, direction, now, kalshi, tc, brain }) {
   const none = { direction, confidencePct: +(r.confidence * 100).toFixed(1), decidedBy: "model", gate: null };
@@ -442,22 +592,19 @@ function decide({ r, interval, direction, now, kalshi, tc, brain }) {
     probe.histZ = brain && brain.available ? brain.z || 0 : 0;
     probe.modelPriorZ = prior.z;
     const lean = leanUp(features(probe)), g = gate();
-    const leanDir = lean >= 0.5 ? "UP" : "DOWN", leanConf = r1(Math.max(lean, 1 - lean) * 100);
     const out = { ...none, gate: g, learnedLeanUpPct: r1(lean * 100) };
     out.kalshiCall = kalshiCallFrom(lean, tc);
     probe.learnedLeanUpPct = r1(lean * 100);
-    out.allIn = allInVerdict(probe, L.target, brain, prior, L);
+    out.allIn = tc && tc.available ? allInVerdict(probe, L.target, brain, prior, L) : null;
     out.allInLayers = { histZ: probe.histZ, modelPriorZ: probe.modelPriorZ };
-    if (!g.proven) {
-      out.reason = g.graded < GATE_MIN
-        ? `Model call used. The learned call needs ${GATE_MIN} graded Kalshi rounds to prove itself (has ${g.graded}).`
-        : `Model call used. The learned call has not proven better: right ${g.learnedRightPct}% vs model ${g.modelRightPct}% over the last ${g.graded} rounds.`;
-      return out;
+    for (const [kind, c] of [["allIn", out.allIn], ["call", out.kalshiCall]]) {
+      if (!c) continue;
+      c.edge = edgeFor(c.direction, c.chancePct, L);
+      c.proof = proofFor(kind, c.chancePct, probe.minutesLeft);
+      const close = c.chancePct < 60, noEdge = c.edge && c.edge.edgeCents <= 0;
+      c.warning = close && noEdge ? "Too close to call, and no edge at this price." : close ? "Too close to call: near a coin flip." : noEdge ? "No edge at this price." : null;
     }
-    if (Math.abs(lean - 0.5) < LEAN_MIN) { out.reason = `Model call used. The learned call is proven but too unsure this round (${out.learnedLeanUpPct}% Up).`; return out; }
-    out.direction = leanDir; out.confidencePct = leanConf; out.decidedBy = "learned";
-    out.reason = `Learned Kalshi call used: right ${g.learnedRightPct}% vs model ${g.modelRightPct}% over the last ${g.graded} rounds (worst case ${g.learnedWorstCasePct}%).` +
-      (leanDir !== direction ? ` It overrode the model's ${direction} (the accuracy and reversal numbers on this card are about the model's ${direction} call).` : ` It agrees with the model.`);
+    out.reason = "Main call is the model's own. Kalshi learning only affects the Kalshi call and the all-in verdict, which answer Kalshi's question.";
     return out;
   } catch (_) { return none; }
 }
@@ -476,7 +623,7 @@ function kalshiCallFrom(lean, tc) {
   if (Math.abs(lean - 0.5) < LEAN_MIN) { base.reason = "Target call used. The learned call is proven but too unsure this round."; return base; }
   const dir = lean >= 0.5 ? "UP" : "DOWN";
   return {
-    direction: dir, chancePct: r1(Math.max(lean, 1 - lean) * 100), by: "learned", gate: g,
+    direction: dir, chancePct: r1(Math.min(0.99, Math.max(lean, 1 - lean)) * 100), by: "learned", gate: g,
     reason: `Learned call used: right ${g.learnedRightPct}% vs target call ${g.modelRightPct}% over the last ${g.graded} rounds (worst case ${g.learnedWorstCasePct}%).` +
       (dir !== tc.direction ? ` It overrode the target call's ${tc.direction}.` : " It agrees with the target call.")
   };
@@ -553,7 +700,7 @@ function learnOne(rec) {
   }
   const t = S.totals;
   t.resolved++;
-  if (rec.outcome === "WIN") t.wins++; else t.losses++;
+  if (rec.outcome === "WIN") t.wins++; else if (rec.outcome === "LOSS") t.losses++;
   if (rec.learnedFromAtTheTime > 0 && rec.learnedLeanUpPct != null) {
     t.learnerJudged++;
     if ((rec.learnedLeanUpPct >= 50) === (rec.winner === "UP")) t.learnerRight++;
@@ -574,6 +721,7 @@ let resolving = null;
 async function resolveDue() {
   if (resolving) return resolving;
   resolving = (async () => {
+    await measureGaps().catch(() => {});
     const flips = require("./kalshi-flips");
     let changed = false;
     for (let i = 0; i < S.records.length; i++) {
@@ -582,7 +730,8 @@ async function resolveDue() {
       const w = await flips.roundResult(rec.ticker);
       if (!w) continue;
       rec.winner = w;
-      rec.outcome = w === (rec.kalshiCallDirection || rec.finalDirection || rec.direction) ? "WIN" : "LOSS";
+      // Older records always have a Kalshi call; a newer one without it is learned from but not scored.
+      rec.outcome = rec.kalshiCallDirection ? (w === rec.kalshiCallDirection ? "WIN" : "LOSS") : null;
       if (rec.targetDirection) rec.targetOutcome = w === rec.targetDirection ? "WIN" : "LOSS";
       rec.kalshiCallOutcome = rec.outcome;
       if (rec.allInDirection) { rec.allInOutcome = w === rec.allInDirection ? "WIN" : "LOSS"; learnAllIn(rec); }
@@ -606,13 +755,21 @@ function report(limit = 10) {
   }).sort((a, b) => b.timesUsed - a.timesUsed);
   return {
     predictionsRemembered: S.records.length,
-    graded: t.resolved, wins: t.wins, losses: t.losses,
-    winRatePct: t.resolved ? r1((t.wins / t.resolved) * 100) : null,
+    graded: t.wins + t.losses, wins: t.wins, losses: t.losses,
+    winRatePct: t.wins + t.losses ? r1((t.wins / (t.wins + t.losses)) * 100) : null,
     learnedLeanRightPct: t.learnerJudged ? r1((t.learnerRight / t.learnerJudged) * 100) : null,
     learnedLeanJudged: t.learnerJudged,
     signalRecordOnKalshi: sigs,
     learnedWeights: Object.entries(S.weights).map(([k, v]) => ({ input: k, weight: +v.toFixed(3) })).sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight)),
-    allInVerdictRecord: allInRecord(),
+    allInVerdictRecord: allInRecord(false),
+    allInAutoRecord: allInRecord(true),
+    yourCalls: tallyOf(S.records.filter(x => !x.auto), "kalshiCallOutcome"),
+    autoCalls: tallyOf(S.records.filter(x => x.auto), "kalshiCallOutcome"),
+    bestTime: bestTime(),
+    priceMatch: priceGap(),
+    money: { allIn: moneyRecord("allIn"), kalshi: moneyRecord("kalshi") },
+    strongCalls: { atLeastPct: STRONG_PCT, yours: { allIn: strongRecord("allIn", false), kalshi: strongRecord("kalshi", false) },
+      auto: { allIn: strongRecord("allIn", true), kalshi: strongRecord("kalshi", true) } },
     allInByConfidence: allInCalibration().filter(b => b.calls).map(({ lo, hi, ...b }) => b),
     allInLearnedAdjustments: Object.entries(S.allInWeights).map(([k, v]) => ({ input: k, weight: +v.toFixed(3) })).sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight)),
     learnedCallStatus: gate(),
@@ -625,7 +782,7 @@ function report(limit = 10) {
     recent: S.records.slice(-limit).reverse().map(x => ({
       askedAt: new Date(x.askedAt).toISOString(), ticker: x.ticker, interval: x.interval,
       direction: x.kalshiCallDirection || x.finalDirection || x.direction, modelDirection: x.direction,
-      kalshiCallBy: x.kalshiCallBy || null, allInDirection: x.allInDirection || null, allInOutcome: x.allInOutcome || null,
+      auto: !!x.auto, kalshiCallBy: x.kalshiCallBy || null, allInDirection: x.allInDirection || null, allInOutcome: x.allInOutcome || null,
       allInUpPct: x.allInUpPct ?? null, minutesLeftWhenCalled: x.minutesLeftExact ?? x.minutesLeft ?? null, target: x.kalshiTarget, targetUpPct: x.targetUpPct ?? null, targetOutcome: x.targetOutcome || null, decidedBy: x.decidedBy || "model", modelOutcome: x.modelOutcome || null,
       upPct: x.upPct, downPct: x.downPct, btcPrice: x.btcPrice, winner: x.winner, outcome: x.outcome, why: x.why
     })),
@@ -637,13 +794,14 @@ function report(limit = 10) {
 // What goes on the prediction card: the learned lean for this round + the record so far.
 async function forPrediction(rec, decision) {
   await resolveDue();
-  const rep = report(5);
+  const rep = report(400);
   return {
     learnedLeanUpPct: rec ? rec.learnedLeanUpPct : null,
     learnedFrom: S.totals.resolved,
-    graded: rep.graded, wins: rep.wins, losses: rep.losses, winRatePct: rep.winRatePct,
+    graded: rep.yourCalls.graded, wins: rep.yourCalls.wins, losses: rep.yourCalls.losses, winRatePct: rep.yourCalls.winRatePct,
+    autoCalls: rep.autoCalls, priceMatch: rep.priceMatch, money: rep.money, strongCalls: rep.strongCalls, allInAutoRecord: rep.allInAutoRecord, bestTime: rep.bestTime,
     learnedLeanRightPct: rep.learnedLeanRightPct, learnedLeanJudged: rep.learnedLeanJudged,
-    recent: rep.recent.filter(x => x.outcome),
+    recent: rep.recent.filter(x => x.outcome && !x.auto).slice(0, 5),
     targetCallRecord: rep.targetCall,
     allInRecord: rep.allInVerdictRecord,
     allInByConfidence: rep.allInByConfidence,
@@ -664,4 +822,4 @@ function register(app) {
   });
 }
 
-module.exports = { register, record, decide, targetCall, forPrediction, resolveDue, report };
+module.exports = { addTick, priceGap, offsetFor, register, record, decide, targetCall, forPrediction, resolveDue, report };

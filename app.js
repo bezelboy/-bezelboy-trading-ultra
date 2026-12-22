@@ -303,12 +303,31 @@ function kalshiHtml(k) {
     (s.flipPctWhenItDropped != null ? ` (${e(s.flipPctWhenItDropped)}% of those rounds)` : "") +
     (s.flipPctOfAllRounds != null ? ` · ${e(s.flipPctOfAllRounds)}% of all rounds` : "");
   const C = k.call, TC = k.targetCall;
-  const callHtml = C ? `<div class="kalshi-call">Kalshi call: <b>${e(C.direction)}</b> · ${e(C.chancePct)}% chance BTC finishes ${C.direction === "UP" ? "at or above" : "below"} ${TC && TC.target != null ? "$" + e(TC.target) : "the target"}</div>
+  const extra = c => {
+    if (!c) return "";
+    const g = c.edge, p = c.proof;
+    return (c.warning ? `<br><small><b>⚠️ ${e(c.warning)}</b></small>` : "") + (g ? `<br><small><b>Edge on ${e(g.side)}:</b> bot ${e(g.botPct)}% vs cost ${e(g.costCents)}¢ + about ${e(g.feeCents)}¢ fee = <b>${g.edgeCents > 0 ? "+" : ""}${e(g.edgeCents)}¢</b> per contract${g.edgeCents > 0 ? " (only if the bot's % is right)" : " (the price is too high for this chance)"}</small>` : "") +
+      (p ? `<br><small><b>Proof check:</b> ${e(p.text)}</small>` : "");
+  };
+  const callHtml = C ? `<div class="kalshi-call">Kalshi call: <b>${e(C.direction)}</b> · ${e(C.chancePct)}% chance BTC finishes ${C.direction === "UP" ? "at or above" : "below"} ${TC && TC.target != null ? "$" + e(TC.target) : "the target"}</div>${extra(C)}<br>
       ${TC && TC.available ? `<small>${e(TC.explain)}</small><br>` : ""}<small>${e(C.reason || "")}</small>
       ${TC && TC.note ? `<br><small>${e(TC.note)}</small>` : ""}`
     : (TC && !TC.available ? `<p><small>${e(TC.reason)}</small></p>` : "");
+  const KL = k.learning;
+  const myHtml = KL ? `<p><small><b>Kalshi call record (your taps):</b> ${KL.graded ? `${e(KL.graded)} graded calls · ${e(KL.wins)} right, ${e(KL.losses)} wrong (${e(KL.winRatePct)}%)` : "no graded calls yet"}${KL.autoCalls && KL.autoCalls.graded ? `<br><b>Automatic calls:</b> ${e(KL.autoCalls.graded)} graded · ${e(KL.autoCalls.wins)} right, ${e(KL.autoCalls.losses)} wrong (${e(KL.autoCalls.winRatePct)}%)` : ""}</small></p>` : "";
+  const mo = KL && KL.money, sc = KL && KL.strongCalls, pm = KL && KL.priceMatch;
+  const cash = v => (v > 0 ? "+" : v < 0 ? "-" : "") + "$" + Math.abs(v).toFixed(2);
+  const moLine = (name, m) => m && m.calls ? `<br>${name}: <b>${e(cash(m.profitDollars))}</b> after fees, on $${e(m.spentDollars.toFixed(2))} spent (${e(m.calls)} calls, won ${e(m.winRatePct)}%)` : "";
+  const moRows = mo ? moLine("All-in", mo.allIn) + moLine("Kalshi call", mo.kalshi) : "";
+  const moHtml = moRows ? `<p><small><b>Money scoreboard (automatic calls, 1 contract each, not real trades):</b>${moRows}</small></p>` : "";
+  const scLine = (name, r) => r && r.graded ? `<br>${name}: ${e(r.wins)} right, ${e(r.losses)} wrong (${e(r.winRatePct)}%)` : "";
+  const scRows = sc ? scLine("All-in, your taps", sc.yours.allIn) + scLine("All-in, automatic", sc.auto.allIn) + scLine("Kalshi call, your taps", sc.yours.kalshi) + scLine("Kalshi call, automatic", sc.auto.kalshi) : "";
+  const scHtml = sc ? `<p><small><b>Strong calls only (${e(sc.atLeastPct)}% or higher):</b>${scRows || "<br>none graded yet"}</small></p>` : "";
+  const pmHtml = pm ? `<p><small><b>Price match with Kalshi:</b> ${pm.rounds < pm.needed ? `collecting, ${e(pm.rounds)} of ${e(pm.needed)} rounds` : pm.used ? `correcting by ${e(cash(pm.offset))} (${e(pm.rounds)} rounds)` : `no steady gap found, no correction (${e(pm.rounds)} rounds)`}</small></p>` : "";
+  const bt = KL && KL.bestTime ? KL.bestTime.filter(b => b.rounds) : [];
+  const btHtml = bt.length ? `<p><small><b>Best time to call (all-in, one call per round):</b><br>${bt.map(b => `${e(b.label)}: right ${e(b.rightPct)}% of ${e(b.rounds)}`).join("<br>")}</small></p>` : "";
   const tr = k.learning && k.learning.targetCallRecord;
-  const trHtml = tr && tr.graded ? `<p><small><b>Target call record:</b> right ${e(tr.rightPct)}% of ${e(tr.graded)} rounds` +
+  const trHtml = tr && tr.graded ? `<p><small><b>Target call record:</b> right ${e(tr.rightPct)}% of ${e(tr.graded)} calls` +
       (tr.byChance && tr.byChance.length ? ` · ${tr.byChance.map(b => `${e(b.band)} calls won ${e(b.wonPct)}% (${e(b.calls)})`).join(", ")}` : "") + `</small></p>` : "";
   const st = k.lastHour.stats;
   const rows = k.lastHour.rounds.filter(r => r.winner).map(r => `<li><b>${e(t(r.openTime))}-${e(t(r.closeTime))}</b> · ${e(r.winner)} won<br>
@@ -317,7 +336,7 @@ function kalshiHtml(k) {
       ${r.source === "minute data" || r.source === "partial" ? "<br><small>From 1-minute data</small>" : ""}</li>`).join("");
   const AI = k.allIn, AR = k.learning && k.learning.allInRecord;
   const TR = AI && AI.trackRecordAtThisLevel;
-  const allInHtml = AI ? `<div class="kalshi-allin"><div class="kalshi-call">All-in verdict: <b>${e(AI.direction)}</b> · ${e(AI.chancePct)}% chance</div>
+  const allInHtml = AI ? `<div class="kalshi-allin"><div class="kalshi-call">All-in verdict: <b>${e(AI.direction)}</b> · ${e(AI.chancePct)}% chance</div>${extra(AI)}
       ${AI.closeTime ? `<div class="kalshi-timer-row">Round ends in <b class="kalshi-timer" data-close="${e(AI.closeTime)}">--:--</b> · called with ${e(AI.minutesLeft)} min left</div>` : ""}
       <small>${e(AI.text)}</small><br>
       <small><b>Its record at this level:</b> ${TR && TR.calls ? `its ${e(TR.band)} calls have been right ${e(TR.rightPct)}% (${e(TR.calls)} calls)` : `no graded ${e(TR ? TR.band : "")} calls yet`}</small><br>
@@ -326,8 +345,8 @@ function kalshiHtml(k) {
       ${AI.kalshiCrowd ? `<small>Kalshi market right now: Up ${e(AI.kalshiCrowd.upPct)}% / Down ${e(AI.kalshiCrowd.downPct)}% (shown for comparison only, NOT used)</small>` : ""}
       ${(AI.steps || []).length ? `<ul class="why">${AI.steps.map(st => `<li><b>${e(st.step)}:</b> ${e(st.detail)}${st.pushes && st.pushes.length ? `<br><small>${st.pushes.map(x => `${e(x.input)} ${x.pushPts > 0 ? "+" : ""}${e(x.pushPts)} pts`).join(", ")}</small>` : ""}</li>`).join("")}</ul>` : ""}
       ${AI.biggestPushes && AI.biggestPushes.length ? `<small>Biggest learned pushes: ${AI.biggestPushes.map(x => `${e(x.input)} ${x.pushPts > 0 ? "+" : ""}${e(x.pushPts)} pts toward Up`).join(", ")}</small><br>` : ""}
-      <small><b>All-in record:</b> ${AR && AR.graded ? `${e(AR.right)} right, ${e(AR.wrong)} wrong (${e(AR.rightPct)}%)${AR.graded > 100 ? ` · last 100: ${e(AR.last100RightPct)}%` : ""}` : "no graded rounds yet"}</small></div>` : "";
-  return box(`${allInHtml}${callHtml}${trHtml}${liveHtml}
+      <small><b>All-in record (your taps):</b> ${AR && AR.graded ? `${e(AR.right)} right, ${e(AR.wrong)} wrong (${e(AR.rightPct)}%)${AR.graded > 100 ? ` · last 100: ${e(AR.last100RightPct)}%` : ""}` : "no graded rounds yet"}${k.learning && k.learning.allInAutoRecord && k.learning.allInAutoRecord.graded ? `<br><b>All-in automatic:</b> ${e(k.learning.allInAutoRecord.right)} right, ${e(k.learning.allInAutoRecord.wrong)} wrong (${e(k.learning.allInAutoRecord.rightPct)}%)` : ""}</small></div>` : "";
+  return box(`${allInHtml}${callHtml}${myHtml}${scHtml}${moHtml}${pmHtml}${btHtml}${trHtml}${liveHtml}
     ${k.last45Min ? `<p><b>Last 45 min (${e(k.last45Min.stats.finishedRounds)} finished rounds)</b><br>
       <small>${side("Up", k.last45Min.stats.up)}</small><br>
       <small>${side("Down", k.last45Min.stats.down)}</small></p>` : ""}

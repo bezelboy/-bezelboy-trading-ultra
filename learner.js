@@ -517,24 +517,28 @@ let log = [];
 try { log = JSON.parse(fs.readFileSync(LOG_FILE, "utf8")); } catch (_) {}
 const UP_URL = process.env.UPSTASH_REDIS_REST_URL, UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN, UP_KEY = "bezelboy_learner_log";
 let saveTimer = null;
+let logLoaded = !(UP_URL && UP_TOKEN);
 function saveLog() {
   try { fs.writeFileSync(LOG_FILE, JSON.stringify(log.slice(-1000))); } catch (_) {}
-  if (!UP_URL || !UP_TOKEN) return;
+  if (!UP_URL || !UP_TOKEN || !logLoaded) return;
   clearTimeout(saveTimer); // optional permanent memory (Upstash Redis), so live learning survives Render restarts
   saveTimer = setTimeout(async () => {
     try { await fetch(`${UP_URL}/set/${UP_KEY}`, { method: "POST", headers: { Authorization: `Bearer ${UP_TOKEN}` }, body: JSON.stringify(log.slice(-1000)) }); } catch (_) {}
   }, 2000);
 }
 async function loadRemoteLog() {
-  if (!UP_URL || !UP_TOKEN) return;
+  if (logLoaded) return;
   try {
     const r = await fetch(`${UP_URL}/get/${UP_KEY}`, { headers: { Authorization: `Bearer ${UP_TOKEN}` } });
     const j = await r.json();
+    if (!r.ok || !j || j.error) throw new Error("storage read failed");
     if (j && typeof j.result === "string") {
       const arr = JSON.parse(j.result);
-      if (Array.isArray(arr) && arr.length >= log.length) log = arr;
+      // keep the saved history and add anything predicted while it was loading
+      if (Array.isArray(arr)) { const have = new Set(arr.map(p => p.id)); log = arr.concat(log.filter(p => !have.has(p.id))); }
     }
-  } catch (_) {}
+    logLoaded = true;
+  } catch (_) { const t = setTimeout(loadRemoteLog, 30e3); if (t.unref) t.unref(); }
 }
 
 let lastResolveAt = 0;
@@ -548,11 +552,16 @@ async function resolveDue(deps, force) {
     return;
   }
   for (const symbol of [...new Set(due.map(p => p.symbol))]) {
+    // Up to 1000 candles come from the exchanges (where the entry price came from); 5000 only for older calls.
+    const mine = due.filter(x => x.symbol === symbol), oldest = Math.min(...mine.map(x => x.resolvesAt));
     let c;
-    try { c = await deps.getCandles(symbol, "1min", 5000, 120e3); } catch (_) { continue; }
-    for (const p of due.filter(x => x.symbol === symbol)) {
+    try {
+      c = await deps.getCandles(symbol, "1min", 1000, 60e3);
+      if (!c.length || c[0].t > oldest) c = await deps.getCandles(symbol, "1min", 5000, 120e3);
+    } catch (_) { continue; }
+    for (const p of mine) {
       if (!c.length || c[0].t > p.resolvesAt) { p.outcome = "VOID"; continue; }   // too old to check
-      const ex = c.find(x => x.t >= p.resolvesAt);
+      const ex = c.find(x => x.t >= p.resolvesAt - 30e3);          // nearest minute, at most 30 s off
       if (!ex) continue;                                                         // not available yet
       if (ex.t - p.resolvesAt > 5 * 60e3) { p.outcome = "VOID"; continue; }      // market was closed
       p.exitPrice = ex.o;
@@ -672,7 +681,7 @@ function liveSnapshot(closed, htf, interval, cached) {
 const clampP = p => Math.min(1 - 1e-6, Math.max(1e-6, p));
 const stripInternal = o => (o && typeof o === "object" ? Object.fromEntries(Object.entries(o).filter(([k]) => k[0] !== "_")) : o);
 
-async function predictLive(deps, symbol, interval) {
+async function predictLive(deps, symbol, interval, opts = {}) {
   const mk = await loadMarket(deps, symbol, interval);
   if (mk.stale) return { stale: true, dataTimestamp: new Date(mk.last.t).toISOString() };
   // Market state (stable/volatile meter with whipsaw, volume, live movement): read fresh, in parallel while the model
@@ -681,7 +690,7 @@ async function predictLive(deps, symbol, interval) {
   // Event filter, order flow, funding / open interest / liquidations: read fresh, in parallel. Never throws.
   const exPromise = upgrades.fetchExtras(symbol, IV_MS[interval], mk.now);
   // Candles with real traded volume (crypto and stocks) for the reversal levels; the same source the market-state button uses. Never throws.
-  const volPromise = flags.on("REVERSALPRICE") ? msapi.loadCandles(deps, symbol, interval, Date.now()).then(v => (v && v.volumeFeed ? v.all : null)).catch(() => null) : Promise.resolve(null);
+  const volPromise = flags.on("REVERSALPRICE") && !opts.auto ? msapi.loadCandles(deps, symbol, interval, Date.now()).then(v => (v && v.volumeFeed ? v.all : null)).catch(() => null) : Promise.resolve(null);
   const cached = modelFor(symbol, interval, mk);
   const snap = liveSnapshot(mk.closed, mk.htf, interval, cached);
 
@@ -752,7 +761,7 @@ async function predictLive(deps, symbol, interval) {
   }, memory.reversalParams()), ex, up);
   // Where this market most likely turns back: from the same fresh candles, after the direction is decided. Never throws.
   let rp = null;
-  if (flags.on("REVERSALPRICE")) {
+  if (flags.on("REVERSALPRICE") && !opts.auto) {
     const lrn = revprice.learnFrom(log, symbol, interval);
     const volCandles = await volPromise;
     try { rp = revprice.compute({ candles: mk.closed, price, up, symbol, htf: mk.htf, htfName: HTF[interval], learn: lrn, volCandles }); } catch (e) { rp = { available: false, reason: "Could not be worked out: " + e.message }; }
@@ -886,34 +895,76 @@ async function analyzerReadings(deps, symbol) {
   return Promise.race([all, new Promise(res => setTimeout(() => res(null), 5000))]);
 }
 
-async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol) {
+async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol, auto) {
   const fallback = { direction, confidencePct: +(r.confidence * 100).toFixed(1), decidedBy: "model" };
   if (!kalshi || !kalshi.live) return fallback;
   try {
     const kl = require("./kalshi-learn");
     await Promise.race([kl.resolveDue(), new Promise(res => setTimeout(res, 3000))]);
     // Kalshi target call: chance BTC finishes above Kalshi's target (distance, time left, real 1-minute volatility).
-    const tc = await Promise.race([kl.targetCall({ deps, symbol, price: r.price, L: kalshi.live, now }), new Promise(res => setTimeout(() => res({ available: false, reason: "Volatility read timed out." }), 4000))]);
+    // Closer to what Kalshi settles on: the three-exchange average; else the bot's live quote; else no call.
+    const comp = await require("./crypto-feeds").getCompositePrice({ symbol }).catch(() => null);
+    // plus the steady gap to Kalshi's settlement number, only once that has proven to make the price closer
+    const offset = kl.offsetFor(comp ? comp.price : r.price);
+    const kPrice = +((comp ? comp.price : r.price) + (comp ? offset : 0)).toFixed(2);
+    const tc = !comp && !/^Live quote/.test(r.priceSource || "")
+      ? { available: false, reason: "No live BTC price right now, so no Kalshi call or all-in verdict this time." }
+      : await Promise.race([kl.targetCall({ deps, symbol, price: kPrice, L: kalshi.live, now, priceFrom: comp ? comp.sources : null, offset: comp ? offset : 0 }), new Promise(res => setTimeout(() => res({ available: false, reason: "Volatility read timed out." }), 4000))]);
     kalshi.targetCall = tc;
     r.analyzers = await analyzerReadings(deps, symbol);
     kalshi.analyzers = r.analyzers;
     // History pattern model for the all-in verdict (kalshi-brain.js): trained on real past 15-min BTC windows.
     const L = kalshi.live, mLeft = L.closeTime ? (Date.parse(L.closeTime) - now) / 60e3 : null;
     const brain = L.target != null && mLeft > 0
-      ? await Promise.race([require("./kalshi-brain").evaluate({ deps, price: r.price, target: Number(L.target), minutesLeft: mLeft }), new Promise(res => setTimeout(() => res({ available: false, reason: "History model is still loading." }), 9000))])
+      ? await Promise.race([require("./kalshi-brain").evaluate({ deps, price: kPrice, target: Number(L.target), minutesLeft: mLeft }), new Promise(res => setTimeout(() => res({ available: false, reason: "History model is still loading." }), 9000))])
       : { available: false, reason: "No Kalshi target this round." };
     const d = kl.decide({ r, interval, direction, now, kalshi, tc, brain });
     kalshi.call = d.kalshiCall || null;
     kalshi.allIn = d.allIn || null;   // all-in verdict vs Kalshi's target (see kalshi-learn.js); changes no other call
-    const rec = kl.record({ r, interval, direction, now, kalshi, finalDirection: d.direction, decidedBy: d.decidedBy, tc, kalshiCall: d.kalshiCall, allIn: d.allIn, allInLayers: d.allInLayers });
+    const rec = kl.record({ r, interval, direction, now, kalshi, finalDirection: d.direction, decidedBy: d.decidedBy, tc, kalshiCall: d.kalshiCall, allIn: d.allIn, allInLayers: d.allInLayers, auto });
     kalshi.learning = await Promise.race([kl.forPrediction(rec, d), new Promise(res => setTimeout(() => res(undefined), 4000))]);
     return d;
   } catch (_) { return fallback; }
 }
 
+// Makes a Kalshi call by itself at 10, 5 and 2 minutes left in every round, so it learns without anyone tapping. These
+// go only into the Kalshi records (marked "auto"), never onto the bot's own scoreboard. KALSHI_AUTO=off stops it.
+// It also reads the price every few seconds in each round's final minute (for the last-minute math).
+// Works only while the server is awake.
+function startAutoKalshi(deps) {
+  if (String(process.env.KALSHI_AUTO || "").toLowerCase() === "off") return;
+  const done = new Set();
+  let busy = false;
+  const tick = async () => {
+    try {
+      const L = require("./kalshi-flips").current();
+      if (!L || !L.closeTime) return;
+      const left = (Date.parse(L.closeTime) - Date.now()) / 60e3;
+      if (left > 0 && left <= 1.1) {
+        const c = await require("./crypto-feeds").getCompositePrice({ symbol: "BTC/USD" });
+        if (c) require("./kalshi-learn").addTick(L.closeTime, c.price, Date.now(), L.ticker);
+      }
+      const at = [10, 5, 2].find(t => left <= t && left > t - 1);
+      if (!at || busy || done.has(L.ticker + at)) return;
+      busy = true; done.add(L.ticker + at);
+      if (done.size > 300) done.clear();
+      try {
+        const r = await predictLive(deps, "BTC/USD", "15min", { auto: true });
+        if (!r.stale) {
+          const kalshi = await kalshiFor("BTC/USD");
+          await kalshiLearnFor(kalshi, r, "15min", r.up ? "UP" : "DOWN", Date.now(), deps, "BTC/USD", true);
+        }
+      } finally { busy = false; }
+    } catch (e) { console.warn("[kalshi-auto]", e.message); }
+  };
+  const timer = setInterval(tick, 5000);
+  if (timer.unref) timer.unref();
+}
+
 // deps: { apiKey, getCandles, normalizeSymbol, normalizeInterval } (same object you give registerPredict)
 function registerLearner(app, deps) {
   loadRemoteLog();
+  startAutoKalshi(deps);
   memory.init();
   upgrades.init();
   const guard = (req, res) => {
