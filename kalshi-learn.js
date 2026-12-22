@@ -29,14 +29,18 @@
 // proven better than the target call on real Kalshi results (same proof rules as below). Every target call is graded
 // against the real Kalshi result, and it checks how often its "70%" calls really win, etc.
 //
-// ALL-IN VERDICT: one UP/DOWN answer to "will BTC finish above or below Kalshi's target?" that uses everything the bot
-// has, connected to its learning: the target math (distance, minutes left, real 1-minute volatility) as the starting
-// point, then learned adjustments for the model's call and confidence (which already include the bot's learned memory)
-// scaled by the time left, the learned memory's own correction, the Kalshi learned lean, every strategy signal, the
-// Kalshi crowd price, the reversal chance (with its learned weights), the higher-timeframe trend, live movement, trending
-// vs ranging, the 30-40% come-back counts this round and each side's flip % over the last 45 min and the last hour.
-// It starts as the target call (which tested well calibrated) and learns from every graded round forever how much each
-// input should push it. It has its own right / wrong record and percentage. It does not change any other call.
+// ALL-IN VERDICT: the bot's OWN answer to "will BTC finish above or below Kalshi's target when the round ends?",
+// built in layers from the time left in the round:
+//   1. distance math: distance to the target, minutes left, real 1-minute volatility
+//   2. history pattern model (kalshi-brain.js): trained on thousands of real past 15-min BTC windows (momentum, RSI,
+//      volatility shift, range position, trend, speed vs time left); used only if it beat distance math on unseen windows
+//   3. the bot's main call, weighted by how accurate it has PROVEN to be on unseen candles, projected over the time left
+//   4. live learning from every graded round, forever, on everything else the bot reads: every strategy signal, the
+//      bot's learned memory correction, reversal chance, higher-timeframe trend, live movement, trending vs ranging,
+//      real order book + trade flow, funding rate, liquidations, the 30-40% come-back counts and the 45-min / 1-hour
+//      flip rates.
+// It does NOT follow the Kalshi crowd price (what's higher on Kalshi is not an input). Own right / wrong record and %.
+// It does not change any other call.
 //
 // Storage: kalshi-learning.json on disk + Upstash (same UPSTASH_REDIS_REST_URL / TOKEN), records saved in chunks of
 // 500 so every result can be kept.
@@ -194,20 +198,50 @@ function extraInputs(r) {
     memoryAdj: r.learnedDir && Number.isFinite(r.learnedDir.adj) ? r.learnedDir.adj : null,
     htfBias: Number.isFinite(r.htfBias) ? r.htfBias : null,
     liveMove: mv.direction === "rising" ? 1 : mv.direction === "falling" ? -1 : 0,
-    regime: ms.regime || null
+    regime: ms.regime || null,
+    ...outsideInputs(r)
   };
+}
+// Real outside data the bot already reads: order book + trade flow, funding rate, liquidations.
+function outsideInputs(r) {
+  const u = r.upgradesInfo || {}, of = u.orderFlow || {}, dv = u.derivatives || {}, lq = dv.liquidations || {};
+  return {
+    orderFlow: of.available && Number.isFinite(of.signal) ? of.signal : null,
+    funding8hPct: dv.available && Number.isFinite(dv.fundingRate8hPct) ? dv.fundingRate8hPct : null,
+    liqNet: dv.available && Number.isFinite(lq.net) ? lq.net : null, liqShare: Number.isFinite(lq.shareOfVolume) ? lq.shareOfVolume : null
+  };
+}
+// Layer 3: the bot's main call as a push, weighted by its PROVEN accuracy on unseen candles, projected over the time
+// left (a call for the next h minutes says nothing beyond h). A coin-flip record adds almost nothing.
+function modelPrior(r, interval, minutesLeft) {
+  try {
+    const ev = r.evalResult, acc = ev && ev.ok && Number.isFinite(ev.unseenAccuracyPct) ? ev.unseenAccuracyPct / 100 : 0.5;
+    const pEff = clamp(0.5 + Math.max(0, acc - 0.5), 0.5, 0.65);
+    const h = { "1min": 1, "5min": 5, "15min": 15, "30min": 30, "45min": 45, "1h": 60, "4h": 240 }[interval] || 15;
+    const T = Math.max(minutesLeft || 1, 1 / 3);
+    const q = Math.sqrt(2) * erfinv(2 * pEff - 1);           // inverse normal of pEff
+    const z = (r.up ? 1 : -1) * q * Math.sqrt(h) * Math.min(T, h) / h / Math.sqrt(T);
+    return { z: +z.toFixed(4), provenAccuracyPct: r1(acc * 100), direction: r.up ? "UP" : "DOWN" };
+  } catch (_) { return { z: 0, provenAccuracyPct: null }; }
+}
+function erfinv(x) {
+  const a = 0.147, ln = Math.log(1 - x * x), t = 2 / (Math.PI * a) + ln / 2;
+  return Math.sign(x) * Math.sqrt(Math.sqrt(t * t - ln / a) - t);
 }
 
 // ---------- all-in verdict ----------
 const AI_LR = 0.03, AI_L2 = 0.01;
 const logit = p => { const q = clamp(p, 0.001, 0.999); return Math.log(q / (1 - q)); };
 function allInFeatures(rec) {
-  const f = features(rec);                      // everything the Kalshi learner tracks (incl. strategies, flips, target)
+  const f = features(rec);                      // everything the Kalshi learner tracks (strategies, flips, counts, ...)
+  delete f.kalshiPrice; delete f.targetDistance; delete f.targetChance; // no crowd-following; distance is layer 1
+  f.orderFlow = Number.isFinite(rec.orderFlow) ? clamp(rec.orderFlow, -1, 1) : 0;
+  f.fundingCrowding = Number.isFinite(rec.funding8hPct) ? clamp(rec.funding8hPct / 0.03, -1, 1) : 0;
+  f.liquidations = Number.isFinite(rec.liqNet) ? clamp(rec.liqNet * (rec.liqShare || 0) / 0.1, -1, 1) : 0;
   const bot = rec.direction === "UP" ? 1 : -1;
   const tl = rec.minutesLeft != null ? clamp(rec.minutesLeft / 15, 0, 1) : 0.5;
   f.modelCallTimesTimeLeft = (Number.isFinite(rec.pUp) ? (rec.pUp - 0.5) * 2 : 0) * Math.sqrt(tl);
   f.learnedMemoryCorrection = Number.isFinite(rec.memoryAdj) ? clamp(rec.memoryAdj, -1, 1) : 0;
-  f.kalshiLearnedLean = Number.isFinite(rec.learnedLeanUpPct) ? (rec.learnedLeanUpPct - 50) / 50 : 0;
   f.higherTimeframe = Number.isFinite(rec.htfBias) ? clamp(rec.htfBias, -1, 1) : 0;
   f.liveMovement = rec.liveMove || 0;
   f.trendingWithCall = rec.regime === "trending" ? bot : 0;
@@ -220,29 +254,42 @@ function allInAnchor(rec) {
   if (Number.isFinite(rec.upPct)) return { p: rec.upPct / 100, from: "Kalshi price" };
   return { p: 0.5, from: "50/50" };
 }
-function allInVerdict(rec, target) {
+const allInOffset = rec => logit(allInAnchor(rec).p) + (Number.isFinite(rec.histZ) ? rec.histZ : 0) + (Number.isFinite(rec.modelPriorZ) ? rec.modelPriorZ : 0);
+function allInVerdict(rec, target, brain, prior) {
   const a = allInAnchor(rec), f = allInFeatures(rec);
-  let z = logit(a.p);
+  const z1 = logit(a.p), z2 = z1 + (rec.histZ || 0), z3 = z2 + (rec.modelPriorZ || 0);
+  let z = z3;
   const contrib = [];
   for (const [k, v] of Object.entries(f)) {
     const c = (S.allInWeights[k] || 0) * v;
     z += c;
-    if (Math.abs(c) > 0.02) contrib.push({ input: k, pushPts: r1((sig(logit(a.p) + c) - a.p) * 100) });
+    if (Math.abs(c) > 0.02) contrib.push({ input: k, pushPts: r1((sig(z3 + c) - sig(z3)) * 100) });
   }
   const pUp = sig(z), direction = pUp >= 0.5 ? "UP" : "DOWN";
   contrib.sort((x, y) => Math.abs(y.pushPts) - Math.abs(x.pushPts));
   const n = S.records.filter(x => x.allInOutcome).length;
+  const pts = (from, to) => r1((sig(to) - sig(from)) * 100);
+  const steps = [
+    { step: "Distance math", detail: `${a.from}: ${r1(a.p * 100)}% Up` },
+    brain && brain.available && brain.model
+      ? { step: "History pattern model", detail: brain.model.beatsDistanceMath
+          ? `${pts(z1, z2) >= 0 ? "+" : ""}${pts(z1, z2)} pts toward Up (tested on ${brain.model.unseenTest.windows} past windows it never saw: right ${brain.model.unseenTest.rightPct}% vs distance math ${brain.model.unseenTest.distanceMathRightPct}%)`
+          : `no push: on ${brain.model.unseenTest.windows} unseen past windows it did not beat distance math (${brain.model.unseenTest.rightPct}% vs ${brain.model.unseenTest.distanceMathRightPct}%), so it adds nothing`,
+          pushes: brain.pushes || [] }
+      : { step: "History pattern model", detail: (brain && brain.reason) || "not available this time" },
+    { step: "Bot's main call", detail: prior ? `${prior.direction}, proven ${prior.provenAccuracyPct}% right on unseen candles: ${pts(z2, z3) >= 0 ? "+" : ""}${pts(z2, z3)} pts toward Up` : "not available" },
+    { step: "Live learning", detail: n ? `${pts(z3, z) >= 0 ? "+" : ""}${pts(z3, z)} pts toward Up from ${n} graded rounds (strategies, order flow, funding, liquidations, flips, market state...)` : "nothing learned yet: starts after the first graded round" }
+  ];
   return {
     direction, chanceUpPct: r1(pUp * 100), chancePct: r1(Math.max(pUp, 1 - pUp) * 100),
-    startedFrom: a.from, startUpPct: r1(a.p * 100), learnedFrom: n,
+    startedFrom: a.from, startUpPct: r1(a.p * 100), learnedFrom: n, steps,
     biggestPushes: contrib.slice(0, 5),
-    text: `All-in verdict: BTC finishes ${direction === "UP" ? "AT OR ABOVE" : "BELOW"} ${target != null ? money(target) : "the target"} (${r1(Math.max(pUp, 1 - pUp) * 100)}%). ` +
-      `Started from the ${a.from} at ${r1(a.p * 100)}% Up` + (n ? `, adjusted by what it learned from ${n} graded rounds.` : ". Nothing learned yet: it starts learning after the first graded round.")
+    text: `BTC finishes ${direction === "UP" ? "AT OR ABOVE" : "BELOW"} ${target != null ? money(target) : "the target"} by the end of this round: ${r1(Math.max(pUp, 1 - pUp) * 100)}%.`
   };
 }
 function learnAllIn(rec) {
-  const a = allInAnchor(rec), f = allInFeatures(rec), y = rec.winner === "UP" ? 1 : 0;
-  let z = logit(a.p);
+  const f = allInFeatures(rec), y = rec.winner === "UP" ? 1 : 0;
+  let z = allInOffset(rec);
   for (const [k, v] of Object.entries(f)) z += (S.allInWeights[k] || 0) * v;
   const err = sig(z) - y;
   for (const [k, v] of Object.entries(f)) {
@@ -260,7 +307,7 @@ function allInRecord() {
 
 // ---------- recording ----------
 // Called right after a BTC/USD prediction. Never throws into the prediction.
-function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy, tc, kalshiCall, allIn }) {
+function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy, tc, kalshiCall, allIn, allInLayers }) {
   try {
     const L = kalshi && kalshi.live;
     if (!L || !L.ticker) return null;
@@ -284,6 +331,7 @@ function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy
       flipHist: flipHistFrom(kalshi),
       ...extraInputs(r),
       allInDirection: allIn ? allIn.direction : null, allInUpPct: allIn ? allIn.chanceUpPct : null, allInOutcome: null,
+      histZ: allInLayers ? allInLayers.histZ : 0, modelPriorZ: allInLayers ? allInLayers.modelPriorZ : 0,
       winner: null, outcome: null, modelOutcome: null, why: null
     };
     if (!dup) {
@@ -320,7 +368,7 @@ function gate(baseline = "model") {
   };
 }
 // Decides the final call for this Kalshi round. Model call unless the learned call has proven better (see top).
-function decide({ r, interval, direction, now, kalshi, tc }) {
+function decide({ r, interval, direction, now, kalshi, tc, brain }) {
   const none = { direction, confidencePct: +(r.confidence * 100).toFixed(1), decidedBy: "model", gate: null };
   try {
     const L = kalshi && kalshi.live;
@@ -338,7 +386,11 @@ function decide({ r, interval, direction, now, kalshi, tc }) {
     const out = { ...none, gate: g, learnedLeanUpPct: r1(lean * 100) };
     out.kalshiCall = kalshiCallFrom(lean, tc);
     probe.learnedLeanUpPct = r1(lean * 100);
-    out.allIn = allInVerdict(probe, L.target);
+    const prior = modelPrior(r, interval, probe.minutesLeft);
+    probe.histZ = brain && brain.available ? brain.z || 0 : 0;
+    probe.modelPriorZ = prior.z;
+    out.allIn = allInVerdict(probe, L.target, brain, prior);
+    out.allInLayers = { histZ: probe.histZ, modelPriorZ: probe.modelPriorZ };
     if (!g.proven) {
       out.reason = g.graded < GATE_MIN
         ? `Model call used. The learned call needs ${GATE_MIN} graded Kalshi rounds to prove itself (has ${g.graded}).`

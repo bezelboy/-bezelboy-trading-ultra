@@ -880,10 +880,15 @@ async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol)
     // Kalshi target call: chance BTC finishes above Kalshi's target (distance, time left, real 1-minute volatility).
     const tc = await Promise.race([kl.targetCall({ deps, symbol, price: r.price, L: kalshi.live, now }), new Promise(res => setTimeout(() => res({ available: false, reason: "Volatility read timed out." }), 4000))]);
     kalshi.targetCall = tc;
-    const d = kl.decide({ r, interval, direction, now, kalshi, tc });
+    // History pattern model for the all-in verdict (kalshi-brain.js): trained on real past 15-min BTC windows.
+    const L = kalshi.live, mLeft = L.closeTime ? (Date.parse(L.closeTime) - now) / 60e3 : null;
+    const brain = L.target != null && mLeft > 0
+      ? await Promise.race([require("./kalshi-brain").evaluate({ deps, price: r.price, target: Number(L.target), minutesLeft: mLeft }), new Promise(res => setTimeout(() => res({ available: false, reason: "History model is still loading." }), 9000))])
+      : { available: false, reason: "No Kalshi target this round." };
+    const d = kl.decide({ r, interval, direction, now, kalshi, tc, brain });
     kalshi.call = d.kalshiCall || null;
     kalshi.allIn = d.allIn || null;   // all-in verdict vs Kalshi's target (see kalshi-learn.js); changes no other call
-    const rec = kl.record({ r, interval, direction, now, kalshi, finalDirection: d.direction, decidedBy: d.decidedBy, tc, kalshiCall: d.kalshiCall, allIn: d.allIn });
+    const rec = kl.record({ r, interval, direction, now, kalshi, finalDirection: d.direction, decidedBy: d.decidedBy, tc, kalshiCall: d.kalshiCall, allIn: d.allIn, allInLayers: d.allInLayers });
     kalshi.learning = await Promise.race([kl.forPrediction(rec, d), new Promise(res => setTimeout(() => res(undefined), 4000))]);
     return d;
   } catch (_) { return fallback; }

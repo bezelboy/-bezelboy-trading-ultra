@@ -288,6 +288,8 @@ require("./kalshi-flips").register(app);
 // Kalshi learning (see kalshi-learn.js): every BTC/USD prediction graded on its Kalshi round, why it won or lost,
 // learned from forever. Separate from the bot's own call. Example: /api/kalshi-learning
 require("./kalshi-learn").register(app);
+// All-in verdict's history pattern model (see kalshi-brain.js): trains on real past 15-min BTC windows at startup.
+setTimeout(() => require("./kalshi-brain").train({ getCandles }).catch(() => {}), 5000);
 
 // Market state button (see market-state-api.js): stability vs volatility, volume and live movement, with the reasons.
 // Example: /api/market-state?symbol=BTC/USD&interval=5min

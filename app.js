@@ -318,8 +318,9 @@ function kalshiHtml(k) {
   const AI = k.allIn, AR = k.learning && k.learning.allInRecord;
   const allInHtml = AI ? `<div class="kalshi-allin"><div class="kalshi-call">All-in verdict: <b>${e(AI.direction)}</b> · ${e(AI.chancePct)}%</div>
       <small>${e(AI.text)}</small>
-      ${AI.biggestPushes && AI.biggestPushes.length ? `<br><small>Biggest learned pushes: ${AI.biggestPushes.map(x => `${e(x.input)} ${x.pushPts > 0 ? "+" : ""}${e(x.pushPts)} pts toward Up`).join(", ")}</small>` : ""}
-      <br><small><b>All-in record:</b> ${AR && AR.graded ? `${e(AR.right)} right, ${e(AR.wrong)} wrong (${e(AR.rightPct)}%)${AR.graded > 100 ? ` · last 100: ${e(AR.last100RightPct)}%` : ""}` : "no graded rounds yet"}</small></div>` : "";
+      ${(AI.steps || []).length ? `<ul class="why">${AI.steps.map(st => `<li><b>${e(st.step)}:</b> ${e(st.detail)}${st.pushes && st.pushes.length ? `<br><small>${st.pushes.map(x => `${e(x.input)} ${x.pushPts > 0 ? "+" : ""}${e(x.pushPts)} pts`).join(", ")}</small>` : ""}</li>`).join("")}</ul>` : ""}
+      ${AI.biggestPushes && AI.biggestPushes.length ? `<small>Biggest learned pushes: ${AI.biggestPushes.map(x => `${e(x.input)} ${x.pushPts > 0 ? "+" : ""}${e(x.pushPts)} pts toward Up`).join(", ")}</small><br>` : ""}
+      <small><b>All-in record:</b> ${AR && AR.graded ? `${e(AR.right)} right, ${e(AR.wrong)} wrong (${e(AR.rightPct)}%)${AR.graded > 100 ? ` · last 100: ${e(AR.last100RightPct)}%` : ""}` : "no graded rounds yet"}</small></div>` : "";
   return box(`${allInHtml}${callHtml}${trHtml}${liveHtml}
     ${k.last45Min ? `<p><b>Last 45 min (${e(k.last45Min.stats.finishedRounds)} finished rounds)</b><br>
       <small>${side("Up", k.last45Min.stats.up)}</small><br>
