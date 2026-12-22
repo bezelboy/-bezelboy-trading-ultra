@@ -822,4 +822,10 @@ function register(app) {
   });
 }
 
-module.exports = { addTick, priceGap, offsetFor, register, record, decide, targetCall, forPrediction, resolveDue, report };
+// The bot's most recent Kalshi call in one round (read by kalshi-context.js).
+function lastCall(ticker) {
+  for (let i = S.records.length - 1; i >= 0; i--) if (S.records[i].ticker === ticker) return S.records[i];
+  return null;
+}
+
+module.exports = { lastCall, addTick, priceGap, offsetFor, register, record, decide, targetCall, forPrediction, resolveDue, report };

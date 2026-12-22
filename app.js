@@ -313,7 +313,8 @@ function kalshiHtml(k) {
       ${TC && TC.available ? `<small>${e(TC.explain)}</small><br>` : ""}<small>${e(C.reason || "")}</small>
       ${TC && TC.note ? `<br><small>${e(TC.note)}</small>` : ""}`
     : (TC && !TC.available ? `<p><small>${e(TC.reason)}</small></p>` : "");
-  const KL = k.learning;
+  const KL = k.learning, MI = k.mainInput;
+  const miHtml = MI ? `<p><small><b>Main prediction + Kalshi info:</b> read ${e(MI.read)} Kalshi inputs before deciding · learned from ${e(MI.learnedFrom)} results · ${MI.proven ? `proven to help, moved it ${MI.pushPoints > 0 ? "+" : ""}${e(MI.pushPoints)} pts toward Up` : `not changing the call yet (${e(MI.testedSlots)} of at least ${e(MI.needed)} tested, and it must beat the call without it)`}</small></p>` : "";
   const myHtml = KL ? `<p><small><b>Kalshi call record (your taps):</b> ${KL.graded ? `${e(KL.graded)} graded calls · ${e(KL.wins)} right, ${e(KL.losses)} wrong (${e(KL.winRatePct)}%)` : "no graded calls yet"}${KL.autoCalls && KL.autoCalls.graded ? `<br><b>Automatic calls:</b> ${e(KL.autoCalls.graded)} graded · ${e(KL.autoCalls.wins)} right, ${e(KL.autoCalls.losses)} wrong (${e(KL.autoCalls.winRatePct)}%)` : ""}</small></p>` : "";
   const mo = KL && KL.money, sc = KL && KL.strongCalls, pm = KL && KL.priceMatch;
   const cash = v => (v > 0 ? "+" : v < 0 ? "-" : "") + "$" + Math.abs(v).toFixed(2);
@@ -346,7 +347,7 @@ function kalshiHtml(k) {
       ${(AI.steps || []).length ? `<ul class="why">${AI.steps.map(st => `<li><b>${e(st.step)}:</b> ${e(st.detail)}${st.pushes && st.pushes.length ? `<br><small>${st.pushes.map(x => `${e(x.input)} ${x.pushPts > 0 ? "+" : ""}${e(x.pushPts)} pts`).join(", ")}</small>` : ""}</li>`).join("")}</ul>` : ""}
       ${AI.biggestPushes && AI.biggestPushes.length ? `<small>Biggest learned pushes: ${AI.biggestPushes.map(x => `${e(x.input)} ${x.pushPts > 0 ? "+" : ""}${e(x.pushPts)} pts toward Up`).join(", ")}</small><br>` : ""}
       <small><b>All-in record (your taps):</b> ${AR && AR.graded ? `${e(AR.right)} right, ${e(AR.wrong)} wrong (${e(AR.rightPct)}%)${AR.graded > 100 ? ` · last 100: ${e(AR.last100RightPct)}%` : ""}` : "no graded rounds yet"}${k.learning && k.learning.allInAutoRecord && k.learning.allInAutoRecord.graded ? `<br><b>All-in automatic:</b> ${e(k.learning.allInAutoRecord.right)} right, ${e(k.learning.allInAutoRecord.wrong)} wrong (${e(k.learning.allInAutoRecord.rightPct)}%)` : ""}</small></div>` : "";
-  return box(`${allInHtml}${callHtml}${myHtml}${scHtml}${moHtml}${pmHtml}${btHtml}${trHtml}${liveHtml}
+  return box(`${allInHtml}${callHtml}${miHtml}${myHtml}${scHtml}${moHtml}${pmHtml}${btHtml}${trHtml}${liveHtml}
     ${k.last45Min ? `<p><b>Last 45 min (${e(k.last45Min.stats.finishedRounds)} finished rounds)</b><br>
       <small>${side("Up", k.last45Min.stats.up)}</small><br>
       <small>${side("Down", k.last45Min.stats.down)}</small></p>` : ""}

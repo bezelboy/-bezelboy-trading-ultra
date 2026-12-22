@@ -48,6 +48,7 @@ const path = require("path");
 const base = require("./predict");
 const blend = require("./market-blend");
 const memory = require("./learned-memory");
+const kctx = require("./kalshi-context");
 const flags = require("./flags");
 const gbmLib = require("./gbm");
 const calibration = require("./calibration");
@@ -548,7 +549,8 @@ async function resolveDue(deps, force) {
   lastResolveAt = now;
   const due = log.filter(p => !p.outcome && now >= p.resolvesAt + 120e3);
   if (!due.length) {
-    if (memory.learnResolved(log)) saveLog(); // learn from anything finished that the memory has not seen yet
+    const a = memory.learnResolved(log), b = kctx.learnResolved(log, IV_MS);
+    if (a || b) saveLog(); // learn from anything finished that has not been learned yet
     return;
   }
   for (const symbol of [...new Set(due.map(p => p.symbol))]) {
@@ -572,6 +574,7 @@ async function resolveDue(deps, force) {
     }
   }
   memory.learnResolved(log); // every right and wrong call teaches the permanent memory
+  kctx.learnResolved(log, IV_MS);
   saveLog();
 }
 
@@ -708,6 +711,9 @@ async function predictLive(deps, symbol, interval, opts = {}) {
     } catch (_) { priceWarning = "Live quote was unavailable, so the latest candle close is shown instead."; }
   }
 
+  // The bot's Kalshi information, read BEFORE the direction is decided (BTC/USD only, see kalshi-context.js).
+  const kxFeatures = await kctx.collect(deps, symbol, price);
+
   // ---- 1) DIRECTION FIRST, from the model (plus what learned-memory.js has learned from real results) ----
   const p0 = clampP(base.probUp(cached.model, snap.x));
   const shrink = liveShrink(symbol, interval);
@@ -729,7 +735,8 @@ async function predictLive(deps, symbol, interval, opts = {}) {
     if (isOn("WALKFORWARD")) z *= cached.valFactor;                       // confidence factor from walk-forward validation
     const zShrunk = z * shrink.s;                                          // live results trail the model: shrink confidence
     const learnedDir = memory.directionAdjust(symbol, interval, zShrunk, votesByName); // identical until real results exist
-    const zf = learnedDir.z, up = zf >= 0, pModel = sigm(zf);
+    const kx = kctx.apply(interval, learnedDir.z, kxFeatures);       // changes nothing until it has proven it helps
+    const zf = kx.z, up = zf >= 0, pModel = sigm(zf);
     // ---- 2) THEN the market state, event / order-flow / derivatives trims: confidence only. Never change `up`. ----
     const mixed = blend.apply(zf, ms);
     const tr = upgrades.trims(ex, up, off);
@@ -738,7 +745,7 @@ async function predictLive(deps, symbol, interval, opts = {}) {
     // ---- 3) LAST: calibration from real results ("60% confident" should mean 60% right). Cannot flip the call. ----
     const calInfo = isOn("CALIBRATION") && calibrator ? calibration.apply(calibrator, confRaw) : null;
     const conf = calInfo ? calInfo.c : confRaw;
-    return { zShrunk, learnedDir, up, pModel, mixed, tr, confRaw, conf, calInfo, p: up ? conf : 1 - conf };
+    return { zShrunk, learnedDir, kx, up, pModel, mixed, tr, confRaw, conf, calInfo, p: up ? conf : 1 - conf };
   };
   const main = pipe(new Set());
   const abMap = {};
@@ -826,7 +833,8 @@ async function predictLive(deps, symbol, interval, opts = {}) {
     stale: false, up, p, p0, zBase: main.zShrunk, confidence, confRaw: main.confRaw, price, priceSource, priceFetchedAt, priceWarning, last: mk.last,
     reasons: lines.concat(drivers, mixed.lines, main.tr.lines, upLines), strategies, shrink, evalResult: ev, trainSamples: cached.samples,
     trainedAt: new Date(cached.at).toISOString(), htfInterval: htfName || null, htfBias: snap.hb,
-    marketState: mixed.info, msLog: mixed.log, learnedDir: main.learnedDir, rev, rp,
+    marketState: mixed.info, msLog: mixed.log, learnedDir: main.learnedDir,
+    kalshiInput: main.kx.info, kxLog: kxFeatures ? { f: kxFeatures, base: +main.learnedDir.z.toFixed(4) } : null, rev, rp,
     ab: abMap, exLog: upgrades.compactExtras(ex), calLog: main.calInfo ? { raw: +main.calInfo.raw.toFixed(4), to: +main.calInfo.c.toFixed(4) } : null, upgradesInfo
   };
 }
@@ -849,6 +857,7 @@ function recordPrediction(r, symbol, interval, now, direction, grade) {
       strategies: r.strategies.map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 })),
       zBase: +r.zBase.toFixed(4),           // the model's log-odds before the market state: what learned-memory.js learns from
       ms: r.msLog,
+      kx: r.kxLog,                          // Kalshi information read before the call (kalshi-context.js)
       rv: r.rev.log,                        // the reversal chance and its inputs, so it can be checked and re-learned
       ab: r.ab,                             // the same prediction recomputed with each upgrade switched off (see ab.js)
       ex: r.exLog, cal: r.calLog,
@@ -898,6 +907,7 @@ async function analyzerReadings(deps, symbol) {
 async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol, auto) {
   const fallback = { direction, confidencePct: +(r.confidence * 100).toFixed(1), decidedBy: "model" };
   if (!kalshi || !kalshi.live) return fallback;
+  kalshi.mainInput = r.kalshiInput || null;
   try {
     const kl = require("./kalshi-learn");
     await Promise.race([kl.resolveDue(), new Promise(res => setTimeout(res, 3000))]);
@@ -966,6 +976,7 @@ function registerLearner(app, deps) {
   loadRemoteLog();
   startAutoKalshi(deps);
   memory.init();
+  kctx.init();
   upgrades.init();
   const guard = (req, res) => {
     if (!deps.apiKey) { res.status(503).json({ error: "Market data key is not configured on the server." }); return null; }
