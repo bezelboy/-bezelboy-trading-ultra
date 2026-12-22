@@ -297,9 +297,9 @@ function kalshiHtml(k) {
   const L = k.live;
   const liveHtml = L ? `<p>Market at the moment of this prediction (${e(new Date(L.readAt).toLocaleTimeString())}):<br>
       Up ${e(L.upPct)}% · Down ${e(L.downPct)}%${L.target != null ? ` · target $${e(L.target)}` : ""}<br>
-      <small>Round ends ${e(t(L.closeTime))}. So far this round, went above 40% and came back down to 30-40%: Up ${e(L.upTimesDroppedTo30to40SoFar ?? 0)} times, Down ${e(L.downTimesDroppedTo30to40SoFar ?? 0)} times.</small></p>`
+      <small>Round ends ${e(t(L.closeTime))}. So far this round, went past 30% or 40% and came back into 30-40%: Up ${e(L.upTimesDroppedTo30to40SoFar ?? 0)} times, Down ${e(L.downTimesDroppedTo30to40SoFar ?? 0)} times.</small></p>`
     : `<p><small>No open Kalshi round right now.</small></p>`;
-  const side = (name, s) => `${name}: came back down to 30-40% in ${e(s.roundsItDroppedTo30to40)} rounds, still won ${e(s.flips)}` +
+  const side = (name, s) => `${name}: came back into 30-40% in ${e(s.roundsItDroppedTo30to40)} rounds, still won ${e(s.flips)}` +
     (s.flipPctWhenItDropped != null ? ` (${e(s.flipPctWhenItDropped)}% of those rounds)` : "") +
     (s.flipPctOfAllRounds != null ? ` · ${e(s.flipPctOfAllRounds)}% of all rounds` : "");
   const C = k.call, TC = k.targetCall;
@@ -312,10 +312,13 @@ function kalshiHtml(k) {
       (tr.byChance && tr.byChance.length ? ` · ${tr.byChance.map(b => `${e(b.band)} calls won ${e(b.wonPct)}% (${e(b.calls)})`).join(", ")}` : "") + `</small></p>` : "";
   const st = k.lastHour.stats;
   const rows = k.lastHour.rounds.filter(r => r.winner).map(r => `<li><b>${e(t(r.openTime))}-${e(t(r.closeTime))}</b> · ${e(r.winner)} won<br>
-      Up came back down to 30-40% ${e(r.upTimesDroppedTo30to40)} times (lowest ${e(r.upLowestPct ?? "?")}%)${r.upFlipped ? " · <b>Up flipped</b>" : ""}<br>
-      Down came back down to 30-40% ${e(r.downTimesDroppedTo30to40)} times (lowest ${e(r.downLowestPct ?? "?")}%)${r.downFlipped ? " · <b>Down flipped</b>" : ""}
+      Up came back into 30-40% ${e(r.upTimesDroppedTo30to40)} times (lowest ${e(r.upLowestPct ?? "?")}%)${r.upFlipped ? " · <b>Up flipped</b>" : ""}<br>
+      Down came back into 30-40% ${e(r.downTimesDroppedTo30to40)} times (lowest ${e(r.downLowestPct ?? "?")}%)${r.downFlipped ? " · <b>Down flipped</b>" : ""}
       ${r.source === "minute data" || r.source === "partial" ? "<br><small>From 1-minute data</small>" : ""}</li>`).join("");
   return box(`${callHtml}${trHtml}${liveHtml}
+    ${k.last45Min ? `<p><b>Last 45 min (${e(k.last45Min.stats.finishedRounds)} finished rounds)</b><br>
+      <small>${side("Up", k.last45Min.stats.up)}</small><br>
+      <small>${side("Down", k.last45Min.stats.down)}</small></p>` : ""}
     <p><b>Last hour (${e(st.finishedRounds)} finished rounds)</b><br>
       <small>${side("Up", st.up)}</small><br>
       <small>${side("Down", st.down)}</small></p>

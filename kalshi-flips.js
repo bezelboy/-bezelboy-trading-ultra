@@ -1,10 +1,10 @@
 // Kalshi BTC 15-min flip tracker (series KXBTC15M).
 //
 // For every 15-min round, separately (rounds are never mixed):
-//   - how many times the UP side went above 40% and then came back down to 30-40%
-//   - how many times the DOWN side went above 40% and then came back down to 30-40%
+//   - how many times the UP side went past 30% or 40% and came back into 30-40% (anywhere from 30% to 40%)
+//   - how many times the DOWN side did the same
 //   - which side won (settled at 100%)
-//   - "flipped": that side came back down to 30-40% during the round and still won
+//   - "flipped": that side came back into 30-40% during the round and still won
 // Then the percentage of rounds each side flipped.
 //
 // Prices are the BUY price of each side (what you pay when you press Up or Down): Up = yes ask, Down = no ask.
@@ -92,20 +92,22 @@ function settle(round, m) {
   return true;
 }
 
-// One live reading. Counts a "came back down" only when the side had gone ABOVE 40% and then came back down to 30-40%
-// (or straight through it). Climbing up into 30-40% from below does not count. The side then has to go above 40% again
-// before the next one counts.
+// One live reading. Counts each time a side was OUTSIDE 30-40% (above 40% or below 30%) and came back into 30-40%,
+// anywhere from 30% to 40%. Only readings that actually land in 30-40% count, so the jump to 100% / 0% when a round
+// settles is never counted. The round's very first reading does not count (it did not come back from anywhere).
+const zoneOf = v => (v > BAND_HI ? "above" : v < BAND_LO ? "below" : "in");
 function countLive(round, upPct, downPct) {
-  const t = tracking[round.ticker] || (tracking[round.ticker] = { upArmed: false, downArmed: false });
-  const step = (side, v, armedKey) => {
+  const t = tracking[round.ticker] || (tracking[round.ticker] = { upZone: null, downZone: null });
+  const step = (side, v, zKey) => {
     if (v == null) return;
     const s = round[side];
     s.lowestPct = s.lowestPct == null ? v : Math.min(s.lowestPct, v);
-    if (t[armedKey] && v <= BAND_HI) { s.dips++; t[armedKey] = false; }
-    if (v > BAND_HI) t[armedKey] = true;
+    const prev = t[zKey], now = zoneOf(v);
+    if (prev && prev !== "in" && now === "in") s.dips++;
+    t[zKey] = now;
   };
-  step("up", upPct, "upArmed");
-  step("down", downPct, "downArmed");
+  step("up", upPct, "upZone");
+  step("down", downPct, "downZone");
 }
 
 async function poll() {
@@ -151,22 +153,25 @@ async function backfill(hours = 1) {
         const s = Math.floor(Date.parse(m.open_time) / 1000), e = Math.ceil(Date.parse(m.close_time) / 1000);
         try {
           const cj = await kget(`/series/${SERIES}/markets/${encodeURIComponent(m.ticker)}/candlesticks?start_ts=${s}&end_ts=${e}&period_interval=1`);
-          // Same rule from 1-minute data: count when the side had been above 40% and came back down to 30-40% or lower.
-          let upArmed = false, downArmed = false;
-          const step = (side, lo, hi, close, armed) => {
-            if (lo == null || hi == null) return armed;
+          // Same rule from 1-minute data: count when the side was outside 30-40% and came back into it.
+          let upZone = null, downZone = null;
+          const step = (side, lo, hi, close, prev) => {
+            if (lo == null || hi == null) return prev;
             const sd = r[side];
             sd.lowestPct = sd.lowestPct == null ? lo : Math.min(sd.lowestPct, lo);
-            if (armed && lo <= BAND_HI) sd.dips++;                                        // was above, came back down
-            else if (!armed && hi > BAND_HI && close != null && close <= BAND_HI) sd.dips++; // went above and back down inside this minute
-            return close != null ? close > BAND_HI : hi > BAND_HI && lo > BAND_HI;
+            const touched = lo <= BAND_HI && hi >= BAND_LO;
+            const endZone = close != null ? zoneOf(close) : null;
+            const spannedAcross = lo < BAND_LO && hi > BAND_HI && endZone !== "in";             // e.g. the settle jump
+            if (prev && prev !== "in" && touched && !spannedAcross) sd.dips++;                 // came back from outside
+            else if (prev === "in" && (hi > BAND_HI || lo < BAND_LO) && endZone === "in") sd.dips++; // left and came back inside this minute
+            return endZone || prev;
           };
           for (const c of cj.candlesticks || []) {
             const ua = c.yes_ask || {}, yb = c.yes_bid || {};
-            upArmed = step("up", pct(ua.low_dollars), pct(ua.high_dollars), pct(ua.close_dollars), upArmed);
+            upZone = step("up", pct(ua.low_dollars), pct(ua.high_dollars), pct(ua.close_dollars), upZone);
             // Down buy price = 100% - Up bid
             const inv = v => (v == null ? null : +(100 - pct(v)).toFixed(1));
-            downArmed = step("down", inv(yb.high_dollars), inv(yb.low_dollars), inv(yb.close_dollars), downArmed);
+            downZone = step("down", inv(yb.high_dollars), inv(yb.low_dollars), inv(yb.close_dollars), downZone);
           }
         } catch (_) { continue; }
         settle(r, m);
@@ -207,13 +212,15 @@ function report() {
   const all = Object.values(rounds).sort((a, b) => b.closeTime.localeCompare(a.closeTime));
   const hourAgo = Date.now() - 3600e3;
   const lastHour = all.filter(r => Date.parse(r.closeTime) >= hourAgo && Date.parse(r.closeTime) <= Date.now());
+  const last45 = all.filter(r => Date.parse(r.closeTime) >= Date.now() - 45 * 60e3 && Date.parse(r.closeTime) <= Date.now());
   const current = live && rounds[live.ticker] ? rounds[live.ticker] : null;
   return {
     market: "Kalshi BTC 15 min (" + SERIES + ")",
     priceMeaning: "Buy price of each side: Up = what pressing Up costs, Down = what pressing Down costs.",
-    countMeaning: "Counts each time a side went above 40% and then came back down to 30-40%. Climbing up into 30-40% from below does not count.",
-    flipMeaning: "A side flipped when it came back down to 30-40% during the round and still won (settled at 100%).",
+    countMeaning: "Counts each time a side went past 30% or 40% (below 30% or above 40%) and came back anywhere into 30-40%.",
+    flipMeaning: "A side flipped when it came back into 30-40% during the round and still won (settled at 100%).",
     live: live && current ? { ...live, upTimesDroppedTo30to40SoFar: current.up.dips, downTimesDroppedTo30to40SoFar: current.down.dips } : live,
+    last45Min: { stats: flipStats(last45) },
     lastHour: { stats: flipStats(lastHour), rounds: lastHour.map(roundView) },
     allKept: { stats: flipStats(all), rounds: all.slice(0, 50).map(roundView) }
   };

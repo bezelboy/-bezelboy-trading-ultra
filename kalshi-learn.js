@@ -11,7 +11,8 @@
 //
 // For every prediction made while a Kalshi round is open it remembers (forever):
 //   - the call, confidence, BTC price, Kalshi target, Up % / Down % at that moment, time left in the round,
-//     times each side went above 40% and came back down to 30-40% so far, every strategy signal with its reason, and the reversal chance with its factors
+//     times each side went past 30% or 40% and came back into 30-40% so far, each side's flip % over the last 45 min
+//     and the last hour, every strategy signal with its reason, and the reversal chance with its factors
 // When that round settles it grades it: WIN if the bot's direction is the side Kalshi settled at 100%, else LOSS, and
 // writes down WHY: the advantages it had (signals that pointed at the real winner) and the mistakes it made
 // (signals it followed that pointed the wrong way, going with or against the Kalshi favorite, ignoring a high
@@ -141,6 +142,16 @@ async function targetCall({ deps, symbol, price, L, now }) {
 }
 
 // ---------- features ----------
+const flipFeat = (h, k) => (h && Number.isFinite(h[k]) ? (h[k] - 50) / 50 : 0);
+// Flip percentages for each side from the Kalshi snapshot: of the rounds where that side came back into 30-40%, how
+// often it still won. Last 45 min and last hour.
+function flipHistFrom(kalshi) {
+  const g = (w, side) => {
+    const st = kalshi && kalshi[w] && kalshi[w].stats && kalshi[w].stats[side];
+    return st && st.flipPctWhenItDropped != null ? st.flipPctWhenItDropped : null;
+  };
+  return { up45: g("last45Min", "up"), down45: g("last45Min", "down"), up60: g("lastHour", "up"), down60: g("lastHour", "down") };
+}
 function features(rec) {
   const bot = rec.direction === "UP" ? 1 : -1;
   const f = {
@@ -152,7 +163,10 @@ function features(rec) {
     dropsSoFar: clamp(((rec.upDipsSoFar || 0) - (rec.downDipsSoFar || 0)) / 3, -1, 1),
     reversalChance: rec.reversalPct != null ? bot * (50 - rec.reversalPct) / 50 : 0,
     targetDistance: Number.isFinite(rec.targetZ) ? clamp(rec.targetZ, -4, 4) / 2 : 0,
-    targetChance: Number.isFinite(rec.targetUpPct) ? (rec.targetUpPct - 50) / 50 : 0
+    targetChance: Number.isFinite(rec.targetUpPct) ? (rec.targetUpPct - 50) / 50 : 0,
+    // How often each side came back into 30-40% and still won, over the last 45 min and the last hour (0 if none yet)
+    upFlipRate45m: flipFeat(rec.flipHist, "up45"), downFlipRate45m: flipFeat(rec.flipHist, "down45"),
+    upFlipRate1h: flipFeat(rec.flipHist, "up60"), downFlipRate1h: flipFeat(rec.flipHist, "down60")
   };
   for (const s of rec.strategies || []) if (s.vote) f["strategy: " + s.name] = s.vote;
   return f;
@@ -186,6 +200,7 @@ function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy
       kalshiCallDirection: kalshiCall ? kalshiCall.direction : (finalDirection || direction), kalshiCallBy: kalshiCall ? kalshiCall.by : (decidedBy || "model"),
       kalshiCallChancePct: kalshiCall ? kalshiCall.chancePct : null,
       targetOutcome: null, kalshiCallOutcome: null,
+      flipHist: flipHistFrom(kalshi),
       winner: null, outcome: null, modelOutcome: null, why: null
     };
     if (!dup) {
@@ -232,7 +247,8 @@ function decide({ r, interval, direction, now, kalshi, tc }) {
       upDipsSoFar: L.upTimesDroppedTo30to40SoFar || 0, downDipsSoFar: L.downTimesDroppedTo30to40SoFar || 0,
       reversalPct: r.rev && r.rev.info ? r.rev.info.chancePct : null,
       strategies: (r.strategies || []).map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 })),
-      targetZ: tc && tc.available ? tc.z : null, targetUpPct: tc && tc.available ? tc.chanceUpPct : null
+      targetZ: tc && tc.available ? tc.z : null, targetUpPct: tc && tc.available ? tc.chanceUpPct : null,
+      flipHist: flipHistFrom(kalshi)
     };
     const lean = leanUp(features(probe)), g = gate();
     const leanDir = lean >= 0.5 ? "UP" : "DOWN", leanConf = r1(Math.max(lean, 1 - lean) * 100);
@@ -308,7 +324,7 @@ function explain(rec) {
     if (won && rec.reversalPct < 50) advantages.push(`Reversal chance was low (${rec.reversalPct}%) and it held`);
   }
   if (rec.upDipsSoFar || rec.downDipsSoFar) {
-    const note = `Before the call this round, Up had gone above 40% and come back down to 30-40% ${rec.upDipsSoFar} times, Down ${rec.downDipsSoFar} times`;
+    const note = `Before the call this round, Up had gone past 30% or 40% and come back into 30-40% ${rec.upDipsSoFar} times, Down ${rec.downDipsSoFar} times`;
     (won ? advantages : mistakes).push(note);
   }
   if (rec.targetDirection && rec.kalshiTarget != null) {
@@ -317,6 +333,11 @@ function explain(rec) {
   }
   if (rec.kalshiCallBy === "learned" && rec.targetDirection && rec.targetDirection !== call) (won ? advantages : mistakes).push(`Learned call overrode the target call's ${rec.targetDirection}`);
   if (rec.decidedBy === "learned" && rec.direction !== call) (won ? advantages : mistakes).push(`Learned call overrode the model's ${rec.direction}`);
+  if (rec.flipHist) {
+    const f = rec.flipHist, show = v => (v == null ? "none yet" : v + "%");
+    const note = `Flip rates before the call (came back into 30-40% and still won): last 45 min Up ${show(f.up45)}, Down ${show(f.down45)}; last hour Up ${show(f.up60)}, Down ${show(f.down60)}`;
+    if (f.up60 != null || f.down60 != null) (won ? advantages : mistakes).push(note);
+  }
   if (rec.learnedLeanUpPct != null && rec.learnedFromAtTheTime > 0) {
     const ll = rec.learnedLeanUpPct >= 50 ? "UP" : "DOWN";
     (ll === w ? advantages : mistakes).push(`Learned lean said ${ll} (${rec.learnedLeanUpPct}% Up)`);
