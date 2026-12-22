@@ -20,6 +20,14 @@
 // result, forever, and each signal's real right/wrong record on Kalshi is kept. Its learned lean for the current round
 // is shown next to the prediction, and its own hit rate is tracked so you can see whether it is getting better.
 //
+// KALSHI TARGET CALL: Kalshi's question is "will BTC finish at or above the target price when the round ends?", not
+// "above the current price". So for every BTC/USD prediction during a round it works out the chance BTC finishes above
+// the target from three real numbers: how far BTC is from the target right now, how many minutes are left, and how much
+// BTC really moves per minute (last 60 one-minute candles). Kalshi settles on a 60-second average, which is allowed for.
+// That gives the Kalshi call (UP = finish above target, DOWN = below). The learned call replaces it ONLY when it has
+// proven better than the target call on real Kalshi results (same proof rules as below). Every target call is graded
+// against the real Kalshi result, and it checks how often its "70%" calls really win, etc.
+//
 // Storage: kalshi-learning.json on disk + Upstash (same UPSTASH_REDIS_REST_URL / TOKEN), records saved in chunks of
 // 500 so every result can be kept.
 // Endpoint: /api/kalshi-learning
@@ -87,6 +95,51 @@ async function init() {
   } catch (_) {}
 }
 
+// ---------- Kalshi target call ----------
+function erf(x) {
+  const t = 1 / (1 + 0.3275911 * Math.abs(x));
+  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
+  return x >= 0 ? y : -y;
+}
+const normCdf = x => 0.5 * (1 + erf(x / Math.SQRT2));
+const money = v => "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+// Chance BTC finishes at or above Kalshi's target. Never throws; returns { available:false, reason } if it can't tell.
+async function targetCall({ deps, symbol, price, L, now }) {
+  try {
+    if (!L || L.target == null || !price || !L.closeTime) return { available: false, reason: "Kalshi did not give a target price for this round." };
+    const target = Number(L.target), minutesLeft = (Date.parse(L.closeTime) - now) / 60e3;
+    if (!(minutesLeft > 0)) return { available: false, reason: "This Kalshi round is already closing." };
+    let sigma = null;
+    try {
+      const cs = await deps.getCandles(symbol, "1min");
+      const c = (cs || []).slice(-61).map(x => x.c).filter(v => v > 0);
+      const rets = [];
+      for (let i = 1; i < c.length; i++) rets.push(Math.log(c[i] / c[i - 1]));
+      if (rets.length >= 20) {
+        const m = rets.reduce((a, b) => a + b, 0) / rets.length;
+        sigma = Math.sqrt(rets.reduce((a, b) => a + (b - m) ** 2, 0) / (rets.length - 1));
+      }
+    } catch (_) {}
+    if (!sigma) return { available: false, reason: "Could not read BTC's 1-minute moves right now, so the chance vs the target was not worked out." };
+    // Kalshi settles on the average of the last 60 seconds: that average moves a little less than the final tick.
+    const tEff = Math.max(minutesLeft - 2 / 3, 1 / 3);
+    const spread = sigma * Math.sqrt(tEff);
+    const z = Math.log(price / target) / spread;
+    const pUp = normCdf(z);
+    const direction = pUp >= 0.5 ? "UP" : "DOWN";
+    const distance = price - target, typicalMove = price * spread;
+    return {
+      available: true, target, price: +price, distance: +distance.toFixed(2), minutesLeft: r1(minutesLeft),
+      typicalMoveDollars: +typicalMove.toFixed(2), z: +z.toFixed(3),
+      chanceUpPct: r1(pUp * 100), direction, chancePct: r1(Math.max(pUp, 1 - pUp) * 100),
+      explain: `BTC is ${money(Math.abs(distance))} ${distance >= 0 ? "above" : "below"} the ${money(target)} target with ${r1(minutesLeft)} min left. ` +
+        `BTC's typical move over that time right now is about ${money(typicalMove)}, so the chance it finishes ${direction === "UP" ? "at or above" : "below"} the target is ${r1(Math.max(pUp, 1 - pUp) * 100)}%.`,
+      note: "Uses the bot's exchange price; Kalshi settles on the CF Benchmarks index, which can differ by a few dollars."
+    };
+  } catch (_) { return { available: false, reason: "Target chance unavailable." }; }
+}
+
 // ---------- features ----------
 function features(rec) {
   const bot = rec.direction === "UP" ? 1 : -1;
@@ -97,7 +150,9 @@ function features(rec) {
     kalshiPrice: rec.upPct != null ? (rec.upPct - 50) / 50 : 0,
     timeLeft: rec.minutesLeft != null ? clamp(rec.minutesLeft / 15, 0, 1) * bot : 0,
     dropsSoFar: clamp(((rec.upDipsSoFar || 0) - (rec.downDipsSoFar || 0)) / 3, -1, 1),
-    reversalChance: rec.reversalPct != null ? bot * (50 - rec.reversalPct) / 50 : 0
+    reversalChance: rec.reversalPct != null ? bot * (50 - rec.reversalPct) / 50 : 0,
+    targetDistance: Number.isFinite(rec.targetZ) ? clamp(rec.targetZ, -4, 4) / 2 : 0,
+    targetChance: Number.isFinite(rec.targetUpPct) ? (rec.targetUpPct - 50) / 50 : 0
   };
   for (const s of rec.strategies || []) if (s.vote) f["strategy: " + s.name] = s.vote;
   return f;
@@ -110,7 +165,7 @@ function leanUp(f) {
 
 // ---------- recording ----------
 // Called right after a BTC/USD prediction. Never throws into the prediction.
-function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy }) {
+function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy, tc, kalshiCall }) {
   try {
     const L = kalshi && kalshi.live;
     if (!L || !L.ticker) return null;
@@ -126,6 +181,11 @@ function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy
       reversalPct: r.rev && r.rev.info ? r.rev.info.chancePct : null,
       reversalFactors: r.rev && r.rev.info && r.rev.info.factors ? r.rev.info.factors.map(x => ({ name: x.name, effectPoints: x.effectPoints, detail: x.detail })) : [],
       finalDirection: finalDirection || direction, decidedBy: decidedBy || "model",
+      targetDirection: tc && tc.available ? tc.direction : null, targetUpPct: tc && tc.available ? tc.chanceUpPct : null,
+      targetZ: tc && tc.available ? tc.z : null, minutesLeftExact: tc && tc.available ? tc.minutesLeft : null,
+      kalshiCallDirection: kalshiCall ? kalshiCall.direction : (finalDirection || direction), kalshiCallBy: kalshiCall ? kalshiCall.by : (decidedBy || "model"),
+      kalshiCallChancePct: kalshiCall ? kalshiCall.chancePct : null,
+      targetOutcome: null, kalshiCallOutcome: null,
       winner: null, outcome: null, modelOutcome: null, why: null
     };
     if (!dup) {
@@ -145,22 +205,24 @@ function wilsonLow(k, n, z = 1.96) {
   const p = k / n, d = 1 + z * z / n;
   return (p + z * z / (2 * n) - z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / d;
 }
-function gate() {
-  const judged = S.records.filter(x => x.winner && x.learnedLeanUpPct != null && x.learnedFromAtTheTime >= GATE_TRAINED_AFTER).slice(-GATE_WINDOW);
+// baseline "model": learned lean vs the model's own call. baseline "target": learned lean vs the Kalshi target call.
+function gate(baseline = "model") {
+  const judged = S.records.filter(x => x.winner && x.learnedLeanUpPct != null && x.learnedFromAtTheTime >= GATE_TRAINED_AFTER &&
+    (baseline !== "target" || x.targetDirection)).slice(-GATE_WINDOW);
   const n = judged.length;
   const leanRight = judged.filter(x => (x.learnedLeanUpPct >= 50) === (x.winner === "UP")).length;
-  const modelRight = judged.filter(x => x.direction === x.winner).length;
+  const modelRight = judged.filter(x => (baseline === "target" ? x.targetDirection : x.direction) === x.winner).length;
   const leanPct = n ? leanRight / n : null, modelPct = n ? modelRight / n : null, low = wilsonLow(leanRight, n);
   const proven = n >= GATE_MIN && low > modelPct && low > 0.5;
   return {
-    proven, graded: n, needed: GATE_MIN,
+    proven, graded: n, needed: GATE_MIN, comparedWith: baseline === "target" ? "target call" : "model call",
     learnedRightPct: leanPct == null ? null : r1(leanPct * 100),
     modelRightPct: modelPct == null ? null : r1(modelPct * 100),
     learnedWorstCasePct: n ? r1(low * 100) : null
   };
 }
 // Decides the final call for this Kalshi round. Model call unless the learned call has proven better (see top).
-function decide({ r, interval, direction, now, kalshi }) {
+function decide({ r, interval, direction, now, kalshi, tc }) {
   const none = { direction, confidencePct: +(r.confidence * 100).toFixed(1), decidedBy: "model", gate: null };
   try {
     const L = kalshi && kalshi.live;
@@ -169,11 +231,13 @@ function decide({ r, interval, direction, now, kalshi }) {
       direction, pUp: r.p, upPct: L.upPct, minutesLeft: L.closeTime ? (Date.parse(L.closeTime) - now) / 60e3 : null,
       upDipsSoFar: L.upTimesDroppedTo30to40SoFar || 0, downDipsSoFar: L.downTimesDroppedTo30to40SoFar || 0,
       reversalPct: r.rev && r.rev.info ? r.rev.info.chancePct : null,
-      strategies: (r.strategies || []).map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 }))
+      strategies: (r.strategies || []).map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 })),
+      targetZ: tc && tc.available ? tc.z : null, targetUpPct: tc && tc.available ? tc.chanceUpPct : null
     };
     const lean = leanUp(features(probe)), g = gate();
     const leanDir = lean >= 0.5 ? "UP" : "DOWN", leanConf = r1(Math.max(lean, 1 - lean) * 100);
     const out = { ...none, gate: g, learnedLeanUpPct: r1(lean * 100) };
+    out.kalshiCall = kalshiCallFrom(lean, tc);
     if (!g.proven) {
       out.reason = g.graded < GATE_MIN
         ? `Model call used. The learned call needs ${GATE_MIN} graded Kalshi rounds to prove itself (has ${g.graded}).`
@@ -188,11 +252,42 @@ function decide({ r, interval, direction, now, kalshi }) {
   } catch (_) { return none; }
 }
 
+// The call for the Kalshi bet: the target call, unless the learned call has proven better than the target call.
+function kalshiCallFrom(lean, tc) {
+  if (!tc || !tc.available) return null;
+  const g = gate("target");
+  const base = { direction: tc.direction, chancePct: tc.chancePct, by: "target", gate: g };
+  if (!g.proven) {
+    base.reason = g.graded < GATE_MIN
+      ? `Target call used. The learned call needs ${GATE_MIN} graded rounds to prove it beats the target call (has ${g.graded}).`
+      : `Target call used. The learned call has not proven better: right ${g.learnedRightPct}% vs target call ${g.modelRightPct}% over the last ${g.graded} rounds.`;
+    return base;
+  }
+  if (Math.abs(lean - 0.5) < LEAN_MIN) { base.reason = "Target call used. The learned call is proven but too unsure this round."; return base; }
+  const dir = lean >= 0.5 ? "UP" : "DOWN";
+  return {
+    direction: dir, chancePct: r1(Math.max(lean, 1 - lean) * 100), by: "learned", gate: g,
+    reason: `Learned call used: right ${g.learnedRightPct}% vs target call ${g.modelRightPct}% over the last ${g.graded} rounds (worst case ${g.learnedWorstCasePct}%).` +
+      (dir !== tc.direction ? ` It overrode the target call's ${tc.direction}.` : " It agrees with the target call.")
+  };
+}
+
+// How often the target call really won at each chance level (is "70%" really 70%?).
+function targetCalibration() {
+  const done = S.records.filter(x => x.winner && x.targetDirection && x.targetUpPct != null);
+  const bands = [[50, 60], [60, 70], [70, 80], [80, 90], [90, 101]];
+  return bands.map(([lo, hi]) => {
+    const inB = done.filter(x => { const c = Math.max(x.targetUpPct, 100 - x.targetUpPct); return c >= lo && c < hi; });
+    const won = inB.filter(x => x.targetDirection === x.winner).length;
+    return { band: `${lo}-${Math.min(hi, 100)}%`, calls: inB.length, wonPct: inB.length ? r1((won / inB.length) * 100) : null };
+  }).filter(b => b.calls);
+}
+
 // ---------- grading + learning ----------
 function explain(rec) {
-  const call = rec.finalDirection || rec.direction;
+  const call = rec.kalshiCallDirection || rec.finalDirection || rec.direction;
   const won = rec.outcome === "WIN", w = rec.winner, wv = w === "UP" ? 1 : -1, bv = call === "UP" ? 1 : -1;
-  const fav = rec.upPct == null ? null : rec.upPct >= 50 ? "UP" : "DOWN";
+  const fav = rec.upPct == null || rec.upPct === 50 ? null : rec.upPct > 50 ? "UP" : "DOWN";
   const favPct = fav === "UP" ? rec.upPct : rec.downPct;
   const advantages = [], mistakes = [];
   for (const s of rec.strategies || []) {
@@ -216,6 +311,11 @@ function explain(rec) {
     const note = `Before the call this round, Up had dropped to 30-40% ${rec.upDipsSoFar} times and Down ${rec.downDipsSoFar} times`;
     (won ? advantages : mistakes).push(note);
   }
+  if (rec.targetDirection && rec.kalshiTarget != null) {
+    const ln = `Target call said ${rec.targetDirection} (${rec.targetUpPct}% chance Up) with BTC ${money(Math.abs(rec.btcPrice - rec.kalshiTarget))} ${rec.btcPrice >= rec.kalshiTarget ? "above" : "below"} the ${money(rec.kalshiTarget)} target`;
+    (rec.targetDirection === w ? advantages : mistakes).push(ln + (rec.targetDirection === w ? " - right" : " - wrong"));
+  }
+  if (rec.kalshiCallBy === "learned" && rec.targetDirection && rec.targetDirection !== call) (won ? advantages : mistakes).push(`Learned call overrode the target call's ${rec.targetDirection}`);
   if (rec.decidedBy === "learned" && rec.direction !== call) (won ? advantages : mistakes).push(`Learned call overrode the model's ${rec.direction}`);
   if (rec.learnedLeanUpPct != null && rec.learnedFromAtTheTime > 0) {
     const ll = rec.learnedLeanUpPct >= 50 ? "UP" : "DOWN";
@@ -263,7 +363,9 @@ async function resolveDue() {
       const w = await flips.roundResult(rec.ticker);
       if (!w) continue;
       rec.winner = w;
-      rec.outcome = w === (rec.finalDirection || rec.direction) ? "WIN" : "LOSS";
+      rec.outcome = w === (rec.kalshiCallDirection || rec.finalDirection || rec.direction) ? "WIN" : "LOSS";
+      if (rec.targetDirection) rec.targetOutcome = w === rec.targetDirection ? "WIN" : "LOSS";
+      rec.kalshiCallOutcome = rec.outcome;
       rec.modelOutcome = w === rec.direction ? "WIN" : "LOSS";
       rec.why = explain(rec);
       learnOne(rec);
@@ -291,9 +393,16 @@ function report(limit = 10) {
     signalRecordOnKalshi: sigs,
     learnedWeights: Object.entries(S.weights).map(([k, v]) => ({ input: k, weight: +v.toFixed(3) })).sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight)),
     learnedCallStatus: gate(),
+    learnedVsTargetCall: gate("target"),
+    targetCall: (() => {
+      const d = S.records.filter(x => x.targetOutcome);
+      const w = d.filter(x => x.targetOutcome === "WIN").length;
+      return { graded: d.length, rightPct: d.length ? r1((w / d.length) * 100) : null, byChance: targetCalibration() };
+    })(),
     recent: S.records.slice(-limit).reverse().map(x => ({
       askedAt: new Date(x.askedAt).toISOString(), ticker: x.ticker, interval: x.interval,
-      direction: x.finalDirection || x.direction, modelDirection: x.direction, decidedBy: x.decidedBy || "model", modelOutcome: x.modelOutcome || null,
+      direction: x.kalshiCallDirection || x.finalDirection || x.direction, modelDirection: x.direction,
+      kalshiCallBy: x.kalshiCallBy || null, target: x.kalshiTarget, targetUpPct: x.targetUpPct ?? null, targetOutcome: x.targetOutcome || null, decidedBy: x.decidedBy || "model", modelOutcome: x.modelOutcome || null,
       upPct: x.upPct, downPct: x.downPct, btcPrice: x.btcPrice, winner: x.winner, outcome: x.outcome, why: x.why
     })),
     storage: UP_URL && UP_TOKEN ? "Upstash (survives restarts)" : "server disk only (set the Upstash variables to keep it forever)",
@@ -311,6 +420,7 @@ async function forPrediction(rec, decision) {
     graded: rep.graded, wins: rep.wins, losses: rep.losses, winRatePct: rep.winRatePct,
     learnedLeanRightPct: rep.learnedLeanRightPct, learnedLeanJudged: rep.learnedLeanJudged,
     recent: rep.recent.filter(x => x.outcome),
+    targetCallRecord: rep.targetCall,
     decision: decision ? { decidedBy: decision.decidedBy, reason: decision.reason || null, gate: decision.gate } : null
   };
 }
@@ -328,4 +438,4 @@ function register(app) {
   });
 }
 
-module.exports = { register, record, decide, forPrediction, resolveDue, report };
+module.exports = { register, record, decide, targetCall, forPrediction, resolveDue, report };

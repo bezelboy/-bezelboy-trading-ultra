@@ -302,12 +302,20 @@ function kalshiHtml(k) {
   const side = (name, s) => `${name}: dropped to 30-40% in ${e(s.roundsItDroppedTo30to40)} rounds, flipped and won ${e(s.flips)}` +
     (s.flipPctWhenItDropped != null ? ` (${e(s.flipPctWhenItDropped)}% of the rounds it dropped)` : "") +
     (s.flipPctOfAllRounds != null ? ` · ${e(s.flipPctOfAllRounds)}% of all rounds` : "");
+  const C = k.call, TC = k.targetCall;
+  const callHtml = C ? `<div class="kalshi-call">Kalshi call: <b>${e(C.direction)}</b> · ${e(C.chancePct)}% chance BTC finishes ${C.direction === "UP" ? "at or above" : "below"} ${TC && TC.target != null ? "$" + e(TC.target) : "the target"}</div>
+      ${TC && TC.available ? `<small>${e(TC.explain)}</small><br>` : ""}<small>${e(C.reason || "")}</small>
+      ${TC && TC.note ? `<br><small>${e(TC.note)}</small>` : ""}`
+    : (TC && !TC.available ? `<p><small>${e(TC.reason)}</small></p>` : "");
+  const tr = k.learning && k.learning.targetCallRecord;
+  const trHtml = tr && tr.graded ? `<p><small><b>Target call record:</b> right ${e(tr.rightPct)}% of ${e(tr.graded)} rounds` +
+      (tr.byChance && tr.byChance.length ? ` · ${tr.byChance.map(b => `${e(b.band)} calls won ${e(b.wonPct)}% (${e(b.calls)})`).join(", ")}` : "") + `</small></p>` : "";
   const st = k.lastHour.stats;
   const rows = k.lastHour.rounds.filter(r => r.winner).map(r => `<li><b>${e(t(r.openTime))}-${e(t(r.closeTime))}</b> · ${e(r.winner)} won<br>
       Up dropped to 30-40% ${e(r.upTimesDroppedTo30to40)} times (lowest ${e(r.upLowestPct ?? "?")}%)${r.upFlipped ? " · <b>Up flipped</b>" : ""}<br>
       Down dropped to 30-40% ${e(r.downTimesDroppedTo30to40)} times (lowest ${e(r.downLowestPct ?? "?")}%)${r.downFlipped ? " · <b>Down flipped</b>" : ""}
       ${r.source === "minute data" || r.source === "partial" ? "<br><small>From 1-minute data</small>" : ""}</li>`).join("");
-  return box(`${liveHtml}
+  return box(`${callHtml}${trHtml}${liveHtml}
     <p><b>Last hour (${e(st.finishedRounds)} finished rounds)</b><br>
       <small>${side("Up", st.up)}</small><br>
       <small>${side("Down", st.down)}</small></p>
@@ -317,7 +325,7 @@ function kalshiHtml(k) {
 }
 (function () {
   const css = document.createElement("style");
-  css.textContent = `.kalshi{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:8px;text-align:left}`;
+  css.textContent = `.kalshi-call{font-size:17px;margin:6px 0 2px}.kalshi{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:8px;text-align:left}`;
   document.head.appendChild(css);
 })();
 

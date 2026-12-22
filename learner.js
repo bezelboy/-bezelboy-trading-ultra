@@ -871,14 +871,18 @@ async function kalshiFor(symbol) {
 // from it. For BTC/USD during a Kalshi round, the shown call is the learned call ONLY once it has proven better than the
 // model on real Kalshi results; otherwise the model's call is shown unchanged. The model, its scoreboard log and its
 // existing learning always keep the model's own call.
-async function kalshiLearnFor(kalshi, r, interval, direction, now) {
+async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol) {
   const fallback = { direction, confidencePct: +(r.confidence * 100).toFixed(1), decidedBy: "model" };
   if (!kalshi || !kalshi.live) return fallback;
   try {
     const kl = require("./kalshi-learn");
     await Promise.race([kl.resolveDue(), new Promise(res => setTimeout(res, 3000))]);
-    const d = kl.decide({ r, interval, direction, now, kalshi });
-    const rec = kl.record({ r, interval, direction, now, kalshi, finalDirection: d.direction, decidedBy: d.decidedBy });
+    // Kalshi target call: chance BTC finishes above Kalshi's target (distance, time left, real 1-minute volatility).
+    const tc = await Promise.race([kl.targetCall({ deps, symbol, price: r.price, L: kalshi.live, now }), new Promise(res => setTimeout(() => res({ available: false, reason: "Volatility read timed out." }), 4000))]);
+    kalshi.targetCall = tc;
+    const d = kl.decide({ r, interval, direction, now, kalshi, tc });
+    kalshi.call = d.kalshiCall || null;
+    const rec = kl.record({ r, interval, direction, now, kalshi, finalDirection: d.direction, decidedBy: d.decidedBy, tc, kalshiCall: d.kalshiCall });
     kalshi.learning = await Promise.race([kl.forPrediction(rec, d), new Promise(res => setTimeout(() => res(undefined), 4000))]);
     return d;
   } catch (_) { return fallback; }
@@ -917,7 +921,7 @@ function registerLearner(app, deps) {
       const grade = gradeOf(r);
       const rec = recordPrediction(r, symbol, interval, now, direction, grade);
       const kalshi = await kalshiFor(symbol);
-      const fin = await kalshiLearnFor(kalshi, r, interval, direction, now);
+      const fin = await kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol);
 
       res.json({
         symbol, interval, direction: fin.direction,
@@ -978,7 +982,7 @@ function registerLearner(app, deps) {
       const grade = gradeOf(r);
       const rec = recordPrediction(r, symbol, interval, now, direction, grade);
       const kalshi = await kalshiFor(symbol);
-      const fin = await kalshiLearnFor(kalshi, r, interval, direction, now);
+      const fin = await kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol);
 
       const mine = tally(log.filter(p => p.symbol === symbol && p.interval === interval));
       const band = ev && ev.ok ? ev.byConfidence.find(b => {
