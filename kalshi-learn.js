@@ -29,6 +29,15 @@
 // proven better than the target call on real Kalshi results (same proof rules as below). Every target call is graded
 // against the real Kalshi result, and it checks how often its "70%" calls really win, etc.
 //
+// ALL-IN VERDICT: one UP/DOWN answer to "will BTC finish above or below Kalshi's target?" that uses everything the bot
+// has, connected to its learning: the target math (distance, minutes left, real 1-minute volatility) as the starting
+// point, then learned adjustments for the model's call and confidence (which already include the bot's learned memory)
+// scaled by the time left, the learned memory's own correction, the Kalshi learned lean, every strategy signal, the
+// Kalshi crowd price, the reversal chance (with its learned weights), the higher-timeframe trend, live movement, trending
+// vs ranging, the 30-40% come-back counts this round and each side's flip % over the last 45 min and the last hour.
+// It starts as the target call (which tested well calibrated) and learns from every graded round forever how much each
+// input should push it. It has its own right / wrong record and percentage. It does not change any other call.
+//
 // Storage: kalshi-learning.json on disk + Upstash (same UPSTASH_REDIS_REST_URL / TOKEN), records saved in chunks of
 // 500 so every result can be kept.
 // Endpoint: /api/kalshi-learning
@@ -49,6 +58,7 @@ function fresh() {
   return {
     version: 1, createdAt: new Date().toISOString(), updatedAt: null,
     weights: {},                                  // feature -> learned weight
+    allInWeights: {},                             // all-in verdict: feature -> learned adjustment
     totals: { resolved: 0, wins: 0, losses: 0, learnerRight: 0, learnerJudged: 0 },
     signals: {},                                  // signal name -> { pointedRight, pointedWrong }
     records: []
@@ -177,9 +187,80 @@ function leanUp(f) {
   return sig(z);
 }
 
+// Inputs from the rest of the bot (its learned memory, higher timeframe, market state) for the all-in verdict.
+function extraInputs(r) {
+  const ms = r.marketState || {}, mv = ms.movement || {};
+  return {
+    memoryAdj: r.learnedDir && Number.isFinite(r.learnedDir.adj) ? r.learnedDir.adj : null,
+    htfBias: Number.isFinite(r.htfBias) ? r.htfBias : null,
+    liveMove: mv.direction === "rising" ? 1 : mv.direction === "falling" ? -1 : 0,
+    regime: ms.regime || null
+  };
+}
+
+// ---------- all-in verdict ----------
+const AI_LR = 0.03, AI_L2 = 0.01;
+const logit = p => { const q = clamp(p, 0.001, 0.999); return Math.log(q / (1 - q)); };
+function allInFeatures(rec) {
+  const f = features(rec);                      // everything the Kalshi learner tracks (incl. strategies, flips, target)
+  const bot = rec.direction === "UP" ? 1 : -1;
+  const tl = rec.minutesLeft != null ? clamp(rec.minutesLeft / 15, 0, 1) : 0.5;
+  f.modelCallTimesTimeLeft = (Number.isFinite(rec.pUp) ? (rec.pUp - 0.5) * 2 : 0) * Math.sqrt(tl);
+  f.learnedMemoryCorrection = Number.isFinite(rec.memoryAdj) ? clamp(rec.memoryAdj, -1, 1) : 0;
+  f.kalshiLearnedLean = Number.isFinite(rec.learnedLeanUpPct) ? (rec.learnedLeanUpPct - 50) / 50 : 0;
+  f.higherTimeframe = Number.isFinite(rec.htfBias) ? clamp(rec.htfBias, -1, 1) : 0;
+  f.liveMovement = rec.liveMove || 0;
+  f.trendingWithCall = rec.regime === "trending" ? bot : 0;
+  f.rangingWithCall = rec.regime === "ranging" ? bot : 0;
+  return f;
+}
+// Starting point: the target math; if it is unavailable, the Kalshi crowd price; else 50/50.
+function allInAnchor(rec) {
+  if (Number.isFinite(rec.targetUpPct)) return { p: rec.targetUpPct / 100, from: "target math" };
+  if (Number.isFinite(rec.upPct)) return { p: rec.upPct / 100, from: "Kalshi price" };
+  return { p: 0.5, from: "50/50" };
+}
+function allInVerdict(rec, target) {
+  const a = allInAnchor(rec), f = allInFeatures(rec);
+  let z = logit(a.p);
+  const contrib = [];
+  for (const [k, v] of Object.entries(f)) {
+    const c = (S.allInWeights[k] || 0) * v;
+    z += c;
+    if (Math.abs(c) > 0.02) contrib.push({ input: k, pushPts: r1((sig(logit(a.p) + c) - a.p) * 100) });
+  }
+  const pUp = sig(z), direction = pUp >= 0.5 ? "UP" : "DOWN";
+  contrib.sort((x, y) => Math.abs(y.pushPts) - Math.abs(x.pushPts));
+  const n = S.records.filter(x => x.allInOutcome).length;
+  return {
+    direction, chanceUpPct: r1(pUp * 100), chancePct: r1(Math.max(pUp, 1 - pUp) * 100),
+    startedFrom: a.from, startUpPct: r1(a.p * 100), learnedFrom: n,
+    biggestPushes: contrib.slice(0, 5),
+    text: `All-in verdict: BTC finishes ${direction === "UP" ? "AT OR ABOVE" : "BELOW"} ${target != null ? money(target) : "the target"} (${r1(Math.max(pUp, 1 - pUp) * 100)}%). ` +
+      `Started from the ${a.from} at ${r1(a.p * 100)}% Up` + (n ? `, adjusted by what it learned from ${n} graded rounds.` : ". Nothing learned yet: it starts learning after the first graded round.")
+  };
+}
+function learnAllIn(rec) {
+  const a = allInAnchor(rec), f = allInFeatures(rec), y = rec.winner === "UP" ? 1 : 0;
+  let z = logit(a.p);
+  for (const [k, v] of Object.entries(f)) z += (S.allInWeights[k] || 0) * v;
+  const err = sig(z) - y;
+  for (const [k, v] of Object.entries(f)) {
+    const wk = S.allInWeights[k] || 0;
+    S.allInWeights[k] = clamp(wk - AI_LR * (err * v + AI_L2 * wk), -3, 3);
+  }
+}
+function allInRecord() {
+  const d = S.records.filter(x => x.allInOutcome);
+  const right = d.filter(x => x.allInOutcome === "WIN").length;
+  const last = d.slice(-100), lr = last.filter(x => x.allInOutcome === "WIN").length;
+  return { graded: d.length, right, wrong: d.length - right, rightPct: d.length ? r1((right / d.length) * 100) : null,
+    last100RightPct: last.length ? r1((lr / last.length) * 100) : null };
+}
+
 // ---------- recording ----------
 // Called right after a BTC/USD prediction. Never throws into the prediction.
-function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy, tc, kalshiCall }) {
+function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy, tc, kalshiCall, allIn }) {
   try {
     const L = kalshi && kalshi.live;
     if (!L || !L.ticker) return null;
@@ -201,6 +282,8 @@ function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy
       kalshiCallChancePct: kalshiCall ? kalshiCall.chancePct : null,
       targetOutcome: null, kalshiCallOutcome: null,
       flipHist: flipHistFrom(kalshi),
+      ...extraInputs(r),
+      allInDirection: allIn ? allIn.direction : null, allInUpPct: allIn ? allIn.chanceUpPct : null, allInOutcome: null,
       winner: null, outcome: null, modelOutcome: null, why: null
     };
     if (!dup) {
@@ -248,12 +331,14 @@ function decide({ r, interval, direction, now, kalshi, tc }) {
       reversalPct: r.rev && r.rev.info ? r.rev.info.chancePct : null,
       strategies: (r.strategies || []).map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 })),
       targetZ: tc && tc.available ? tc.z : null, targetUpPct: tc && tc.available ? tc.chanceUpPct : null,
-      flipHist: flipHistFrom(kalshi)
+      flipHist: flipHistFrom(kalshi), ...extraInputs(r)
     };
     const lean = leanUp(features(probe)), g = gate();
     const leanDir = lean >= 0.5 ? "UP" : "DOWN", leanConf = r1(Math.max(lean, 1 - lean) * 100);
     const out = { ...none, gate: g, learnedLeanUpPct: r1(lean * 100) };
     out.kalshiCall = kalshiCallFrom(lean, tc);
+    probe.learnedLeanUpPct = r1(lean * 100);
+    out.allIn = allInVerdict(probe, L.target);
     if (!g.proven) {
       out.reason = g.graded < GATE_MIN
         ? `Model call used. The learned call needs ${GATE_MIN} graded Kalshi rounds to prove itself (has ${g.graded}).`
@@ -333,6 +418,10 @@ function explain(rec) {
   }
   if (rec.kalshiCallBy === "learned" && rec.targetDirection && rec.targetDirection !== call) (won ? advantages : mistakes).push(`Learned call overrode the target call's ${rec.targetDirection}`);
   if (rec.decidedBy === "learned" && rec.direction !== call) (won ? advantages : mistakes).push(`Learned call overrode the model's ${rec.direction}`);
+  if (rec.allInDirection) {
+    const ln = `All-in verdict said ${rec.allInDirection} (${rec.allInUpPct}% Up)`;
+    (rec.allInDirection === w ? advantages : mistakes).push(ln + (rec.allInDirection === w ? " - right" : " - wrong"));
+  }
   if (rec.flipHist) {
     const f = rec.flipHist, show = v => (v == null ? "none yet" : v + "%");
     const note = `Flip rates before the call (came back into 30-40% and still won): last 45 min Up ${show(f.up45)}, Down ${show(f.down45)}; last hour Up ${show(f.up60)}, Down ${show(f.down60)}`;
@@ -387,6 +476,7 @@ async function resolveDue() {
       rec.outcome = w === (rec.kalshiCallDirection || rec.finalDirection || rec.direction) ? "WIN" : "LOSS";
       if (rec.targetDirection) rec.targetOutcome = w === rec.targetDirection ? "WIN" : "LOSS";
       rec.kalshiCallOutcome = rec.outcome;
+      if (rec.allInDirection) { rec.allInOutcome = w === rec.allInDirection ? "WIN" : "LOSS"; learnAllIn(rec); }
       rec.modelOutcome = w === rec.direction ? "WIN" : "LOSS";
       rec.why = explain(rec);
       learnOne(rec);
@@ -413,6 +503,8 @@ function report(limit = 10) {
     learnedLeanJudged: t.learnerJudged,
     signalRecordOnKalshi: sigs,
     learnedWeights: Object.entries(S.weights).map(([k, v]) => ({ input: k, weight: +v.toFixed(3) })).sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight)),
+    allInVerdictRecord: allInRecord(),
+    allInLearnedAdjustments: Object.entries(S.allInWeights).map(([k, v]) => ({ input: k, weight: +v.toFixed(3) })).sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight)),
     learnedCallStatus: gate(),
     learnedVsTargetCall: gate("target"),
     targetCall: (() => {
@@ -423,7 +515,7 @@ function report(limit = 10) {
     recent: S.records.slice(-limit).reverse().map(x => ({
       askedAt: new Date(x.askedAt).toISOString(), ticker: x.ticker, interval: x.interval,
       direction: x.kalshiCallDirection || x.finalDirection || x.direction, modelDirection: x.direction,
-      kalshiCallBy: x.kalshiCallBy || null, target: x.kalshiTarget, targetUpPct: x.targetUpPct ?? null, targetOutcome: x.targetOutcome || null, decidedBy: x.decidedBy || "model", modelOutcome: x.modelOutcome || null,
+      kalshiCallBy: x.kalshiCallBy || null, allInDirection: x.allInDirection || null, allInOutcome: x.allInOutcome || null, target: x.kalshiTarget, targetUpPct: x.targetUpPct ?? null, targetOutcome: x.targetOutcome || null, decidedBy: x.decidedBy || "model", modelOutcome: x.modelOutcome || null,
       upPct: x.upPct, downPct: x.downPct, btcPrice: x.btcPrice, winner: x.winner, outcome: x.outcome, why: x.why
     })),
     storage: UP_URL && UP_TOKEN ? "Upstash (survives restarts)" : "server disk only (set the Upstash variables to keep it forever)",
@@ -442,6 +534,7 @@ async function forPrediction(rec, decision) {
     learnedLeanRightPct: rep.learnedLeanRightPct, learnedLeanJudged: rep.learnedLeanJudged,
     recent: rep.recent.filter(x => x.outcome),
     targetCallRecord: rep.targetCall,
+    allInRecord: rep.allInVerdictRecord,
     decision: decision ? { decidedBy: decision.decidedBy, reason: decision.reason || null, gate: decision.gate } : null
   };
 }

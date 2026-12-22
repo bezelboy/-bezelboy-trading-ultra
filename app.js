@@ -280,7 +280,7 @@ function kalshiLearnHtml(L) {
   const rec = L.graded ? `Record on Kalshi: ${e(L.wins)} wins, ${e(L.losses)} losses (${e(L.winRatePct)}%).` +
     (L.learnedLeanJudged ? ` Learned lean right ${e(L.learnedLeanRightPct)}% of ${e(L.learnedLeanJudged)}.` : "") : "";
   const list = (arr, label) => arr && arr.length ? `<br><small><b>${label}:</b> ${arr.map(e).join("; ")}</small>` : "";
-  const recent = (L.recent || []).map(x => `<li><b>${e(x.outcome)}</b> · called ${e(x.direction)}${x.decidedBy === "learned" ? " (learned call)" : ""}, ${e(x.winner)} won · ${e(new Date(x.askedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }))}` +
+  const recent = (L.recent || []).map(x => `<li><b>${e(x.outcome)}</b> · called ${e(x.direction)}${x.decidedBy === "learned" ? " (learned call)" : ""}, ${e(x.winner)} won${x.allInOutcome ? ` · all-in said ${e(x.allInDirection)} (${e(x.allInOutcome === "WIN" ? "right" : "wrong")})` : ""} · ${e(new Date(x.askedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }))}` +
     (x.why ? list(x.why.advantages, "Advantages") + list(x.why.mistakes, "Mistakes") : "") + `</li>`).join("");
   const dec = L.decision && L.decision.reason ? `<br><small><b>${e(L.decision.reason)}</b></small>` : "";
   return `<p><b>Kalshi learning</b>${dec}<br><small>${lean}</small>${rec ? `<br><small>${rec}</small>` : ""}</p>
@@ -315,7 +315,12 @@ function kalshiHtml(k) {
       Up came back into 30-40% ${e(r.upTimesDroppedTo30to40)} times (lowest ${e(r.upLowestPct ?? "?")}%)${r.upFlipped ? " · <b>Up flipped</b>" : ""}<br>
       Down came back into 30-40% ${e(r.downTimesDroppedTo30to40)} times (lowest ${e(r.downLowestPct ?? "?")}%)${r.downFlipped ? " · <b>Down flipped</b>" : ""}
       ${r.source === "minute data" || r.source === "partial" ? "<br><small>From 1-minute data</small>" : ""}</li>`).join("");
-  return box(`${callHtml}${trHtml}${liveHtml}
+  const AI = k.allIn, AR = k.learning && k.learning.allInRecord;
+  const allInHtml = AI ? `<div class="kalshi-allin"><div class="kalshi-call">All-in verdict: <b>${e(AI.direction)}</b> · ${e(AI.chancePct)}%</div>
+      <small>${e(AI.text)}</small>
+      ${AI.biggestPushes && AI.biggestPushes.length ? `<br><small>Biggest learned pushes: ${AI.biggestPushes.map(x => `${e(x.input)} ${x.pushPts > 0 ? "+" : ""}${e(x.pushPts)} pts toward Up`).join(", ")}</small>` : ""}
+      <br><small><b>All-in record:</b> ${AR && AR.graded ? `${e(AR.right)} right, ${e(AR.wrong)} wrong (${e(AR.rightPct)}%)${AR.graded > 100 ? ` · last 100: ${e(AR.last100RightPct)}%` : ""}` : "no graded rounds yet"}</small></div>` : "";
+  return box(`${allInHtml}${callHtml}${trHtml}${liveHtml}
     ${k.last45Min ? `<p><b>Last 45 min (${e(k.last45Min.stats.finishedRounds)} finished rounds)</b><br>
       <small>${side("Up", k.last45Min.stats.up)}</small><br>
       <small>${side("Down", k.last45Min.stats.down)}</small></p>` : ""}
@@ -328,7 +333,7 @@ function kalshiHtml(k) {
 }
 (function () {
   const css = document.createElement("style");
-  css.textContent = `.kalshi-call{font-size:17px;margin:6px 0 2px}.kalshi{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:8px;text-align:left}`;
+  css.textContent = `.kalshi-allin{border-bottom:1px solid var(--line);padding-bottom:8px;margin-bottom:6px}.kalshi-call{font-size:17px;margin:6px 0 2px}.kalshi{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:8px;text-align:left}`;
   document.head.appendChild(css);
 })();
 
