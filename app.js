@@ -269,6 +269,58 @@ async function loadBoard() {
   }
 }
 
+
+// Kalshi learning block (from kalshi-learn.js): learned lean for this round, record so far, and why recent calls won or lost.
+function kalshiLearnHtml(L) {
+  if (!L) return "";
+  const e = escapeHtml;
+  const lean = L.learnedLeanUpPct != null && L.learnedFrom > 0
+    ? `Learned lean for this round: <b>${e(L.learnedLeanUpPct >= 50 ? "UP" : "DOWN")}</b> (${e(L.learnedLeanUpPct)}% Up), learned from ${e(L.learnedFrom)} graded predictions.`
+    : "No graded Kalshi predictions yet, so nothing is learned. It starts learning after the first round settles.";
+  const rec = L.graded ? `Record on Kalshi: ${e(L.wins)} wins, ${e(L.losses)} losses (${e(L.winRatePct)}%).` +
+    (L.learnedLeanJudged ? ` Learned lean right ${e(L.learnedLeanRightPct)}% of ${e(L.learnedLeanJudged)}.` : "") : "";
+  const list = (arr, label) => arr && arr.length ? `<br><small><b>${label}:</b> ${arr.map(e).join("; ")}</small>` : "";
+  const recent = (L.recent || []).map(x => `<li><b>${e(x.outcome)}</b> · called ${e(x.direction)}${x.decidedBy === "learned" ? " (learned call)" : ""}, ${e(x.winner)} won · ${e(new Date(x.askedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }))}` +
+    (x.why ? list(x.why.advantages, "Advantages") + list(x.why.mistakes, "Mistakes") : "") + `</li>`).join("");
+  const dec = L.decision && L.decision.reason ? `<br><small><b>${e(L.decision.reason)}</b></small>` : "";
+  return `<p><b>Kalshi learning</b>${dec}<br><small>${lean}</small>${rec ? `<br><small>${rec}</small>` : ""}</p>
+    ${recent ? `<ul class="why">${recent}</ul>` : ""}`;
+}
+
+// Kalshi BTC 15-min section for BTC/USD predictions (from kalshi-flips.js on the server). Used by both prediction cards.
+function kalshiHtml(k) {
+  if (!k) return "";
+  const e = escapeHtml;
+  const box = inner => `<div class="kalshi"><b>Kalshi BTC 15 min</b>${inner}</div>`;
+  if (k.error) return box(`<p><small>${e(k.error)}</small></p>`);
+  const t = iso => iso ? new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "?";
+  const L = k.live;
+  const liveHtml = L ? `<p>Market at the moment of this prediction (${e(new Date(L.readAt).toLocaleTimeString())}):<br>
+      Up ${e(L.upPct)}% · Down ${e(L.downPct)}%${L.target != null ? ` · target $${e(L.target)}` : ""}<br>
+      <small>Round ends ${e(t(L.closeTime))}. So far this round: Up dropped to 30-40% ${e(L.upTimesDroppedTo30to40SoFar ?? 0)} times, Down ${e(L.downTimesDroppedTo30to40SoFar ?? 0)} times.</small></p>`
+    : `<p><small>No open Kalshi round right now.</small></p>`;
+  const side = (name, s) => `${name}: dropped to 30-40% in ${e(s.roundsItDroppedTo30to40)} rounds, flipped and won ${e(s.flips)}` +
+    (s.flipPctWhenItDropped != null ? ` (${e(s.flipPctWhenItDropped)}% of the rounds it dropped)` : "") +
+    (s.flipPctOfAllRounds != null ? ` · ${e(s.flipPctOfAllRounds)}% of all rounds` : "");
+  const st = k.lastHour.stats;
+  const rows = k.lastHour.rounds.filter(r => r.winner).map(r => `<li><b>${e(t(r.openTime))}-${e(t(r.closeTime))}</b> · ${e(r.winner)} won<br>
+      Up dropped to 30-40% ${e(r.upTimesDroppedTo30to40)} times (lowest ${e(r.upLowestPct ?? "?")}%)${r.upFlipped ? " · <b>Up flipped</b>" : ""}<br>
+      Down dropped to 30-40% ${e(r.downTimesDroppedTo30to40)} times (lowest ${e(r.downLowestPct ?? "?")}%)${r.downFlipped ? " · <b>Down flipped</b>" : ""}
+      ${r.source === "minute data" || r.source === "partial" ? "<br><small>From 1-minute data</small>" : ""}</li>`).join("");
+  return box(`${liveHtml}
+    <p><b>Last hour (${e(st.finishedRounds)} finished rounds)</b><br>
+      <small>${side("Up", st.up)}</small><br>
+      <small>${side("Down", st.down)}</small></p>
+    ${rows ? `<ul class="why">${rows}</ul>` : "<p><small>No finished rounds in the last hour yet.</small></p>"}
+    ${kalshiLearnHtml(k.learning)}
+    <p><small>${e(k.priceMeaning)} ${e(k.flipMeaning)}</small></p>`);
+}
+(function () {
+  const css = document.createElement("style");
+  css.textContent = `.kalshi{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:8px;text-align:left}`;
+  document.head.appendChild(css);
+})();
+
 if (predictButton) predictButton.addEventListener("click", async () => {
   const symbol = document.getElementById("asset").value;
   const interval = document.getElementById("interval").value;
@@ -290,6 +342,7 @@ if (predictButton) predictButton.addEventListener("click", async () => {
       <div class="direction">${escapeHtml(d.direction)}</div>
       <strong>${escapeHtml(d.symbol)} · ${escapeHtml(d.interval)} · ${escapeHtml(d.confidencePct)}% model confidence</strong>
       <p>Price now: ${escapeHtml(d.currentPrice)}${d.priceSource ? `<br><small>${escapeHtml(d.priceSource)}${d.priceFetchedAt ? " · " + escapeHtml(new Date(d.priceFetchedAt).toLocaleTimeString()) : ""}</small>` : ""}<br>${escapeHtml(d.direction === "UP" ? "Expected ABOVE" : "Expected BELOW")} that price at ${escapeHtml(new Date(d.resolvesAt).toLocaleTimeString())}</p>
+      ${kalshiHtml(d.kalshi)}
       <p><b>${escapeHtml(d.grade)}</b><br>${escapeHtml(d.verdict)}</p>
       ${test}
       ${reasons ? `<ul class="why">${reasons}</ul>` : ""}

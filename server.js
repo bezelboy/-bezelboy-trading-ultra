@@ -282,6 +282,13 @@ registerScan(app, { apiKey: API_KEY, getCandles, normalizeSymbol });
 // and adds /api/learning. Example: /api/learning?symbol=EUR/USD&interval=5min
 registerLearner(app, { apiKey: API_KEY, getCandles, getLivePrice, normalizeSymbol, normalizeInterval });
 
+// Kalshi BTC 15-min flip tracker (see kalshi-flips.js): each round's drops into 30-40% for Up and Down, who won,
+// and how often each side flipped. Example: /api/kalshi-flips
+require("./kalshi-flips").register(app);
+// Kalshi learning (see kalshi-learn.js): every BTC/USD prediction graded on its Kalshi round, why it won or lost,
+// learned from forever. Separate from the bot's own call. Example: /api/kalshi-learning
+require("./kalshi-learn").register(app);
+
 // Market state button (see market-state-api.js): stability vs volatility, volume and live movement, with the reasons.
 // Example: /api/market-state?symbol=BTC/USD&interval=5min
 require("./market-state-api").registerMarketState(app, { apiKey: API_KEY, getCandles, getLivePrice, normalizeSymbol, normalizeInterval });

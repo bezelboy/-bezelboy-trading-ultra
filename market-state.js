@@ -182,6 +182,7 @@
       <strong>${esc(d.symbol)} · ${esc(d.interval)} · ${esc(d.confidencePct)}% model confidence</strong>
       <p>Price now: ${esc(d.currentPrice)}${d.priceSource ? `<br><small>${esc(d.priceSource)}${d.priceFetchedAt ? " · " + esc(new Date(d.priceFetchedAt).toLocaleTimeString()) : ""}</small>` : ""}<br>${esc(d.direction === "UP" ? "Expected ABOVE" : "Expected BELOW")} that price at ${esc(new Date(d.resolvesAt).toLocaleTimeString())}</p>
       ${d.priceWarning ? `<p>${esc(d.priceWarning)}</p>` : ""}
+      ${typeof kalshiHtml === "function" ? kalshiHtml(d.kalshi) : ""}
       <div class="meter-parts">
         ${section("Accuracy of this direction", `<small>${acc.join(" ")}</small><small><b>${esc(d.grade)}</b> · ${esc(d.verdict)}</small>`)}
         ${section("Reversal chance", `

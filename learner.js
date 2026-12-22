@@ -855,6 +855,35 @@ function recordPrediction(r, symbol, interval, now, direction, grade) {
   return { resolvesAt, logged: !recent };
 }
 
+// Kalshi BTC 15-min reading at the moment of a BTC/USD prediction (see kalshi-flips.js). Never blocks a prediction:
+// if Kalshi is slow or down, the prediction comes back with kalshi.error instead.
+async function kalshiFor(symbol) {
+  if (symbol !== "BTC/USD") return undefined;
+  try {
+    return await Promise.race([
+      require("./kalshi-flips").snapshot(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("Kalshi did not answer in time.")), 6000))
+    ]);
+  } catch (e) { return { error: e.message || "Kalshi unavailable." }; }
+}
+
+// Kalshi learning (see kalshi-learn.js): remembers this prediction, grades it when the Kalshi round settles and learns
+// from it. For BTC/USD during a Kalshi round, the shown call is the learned call ONLY once it has proven better than the
+// model on real Kalshi results; otherwise the model's call is shown unchanged. The model, its scoreboard log and its
+// existing learning always keep the model's own call.
+async function kalshiLearnFor(kalshi, r, interval, direction, now) {
+  const fallback = { direction, confidencePct: +(r.confidence * 100).toFixed(1), decidedBy: "model" };
+  if (!kalshi || !kalshi.live) return fallback;
+  try {
+    const kl = require("./kalshi-learn");
+    await Promise.race([kl.resolveDue(), new Promise(res => setTimeout(res, 3000))]);
+    const d = kl.decide({ r, interval, direction, now, kalshi });
+    const rec = kl.record({ r, interval, direction, now, kalshi, finalDirection: d.direction, decidedBy: d.decidedBy });
+    kalshi.learning = await Promise.race([kl.forPrediction(rec, d), new Promise(res => setTimeout(() => res(undefined), 4000))]);
+    return d;
+  } catch (_) { return fallback; }
+}
+
 // deps: { apiKey, getCandles, normalizeSymbol, normalizeInterval } (same object you give registerPredict)
 function registerLearner(app, deps) {
   loadRemoteLog();
@@ -887,17 +916,21 @@ function registerLearner(app, deps) {
       const ev = r.evalResult;
       const grade = gradeOf(r);
       const rec = recordPrediction(r, symbol, interval, now, direction, grade);
+      const kalshi = await kalshiFor(symbol);
+      const fin = await kalshiLearnFor(kalshi, r, interval, direction, now);
 
       res.json({
-        symbol, interval, direction,
-        call: `Price will be ${r.up ? "ABOVE" : "BELOW"} ${r.price} at ${new Date(rec.resolvesAt).toISOString()}`,
+        symbol, interval, direction: fin.direction,
+        modelDirection: direction, decidedBy: fin.decidedBy, modelConfidencePct: +(r.confidence * 100).toFixed(1),
+        call: `Price will be ${fin.direction === "UP" ? "ABOVE" : "BELOW"} ${r.price} at ${new Date(rec.resolvesAt).toISOString()}`,
         probabilityUpPct: +(r.p * 100).toFixed(1),
-        confidencePct: +(r.confidence * 100).toFixed(1),
+        confidencePct: fin.confidencePct,
         grade,
         currentPrice: r.price,
         priceSource: r.priceSource,
         priceFetchedAt: new Date(r.priceFetchedAt).toISOString(),
         priceWarning: r.priceWarning,
+        kalshi,
         askedAt: new Date(now).toISOString(),
         resolvesAt: new Date(rec.resolvesAt).toISOString(),
         dataTimestamp: new Date(r.last.t).toISOString(),
@@ -944,6 +977,8 @@ function registerLearner(app, deps) {
       const ev = r.evalResult;
       const grade = gradeOf(r);
       const rec = recordPrediction(r, symbol, interval, now, direction, grade);
+      const kalshi = await kalshiFor(symbol);
+      const fin = await kalshiLearnFor(kalshi, r, interval, direction, now);
 
       const mine = tally(log.filter(p => p.symbol === symbol && p.interval === interval));
       const band = ev && ev.ok ? ev.byConfidence.find(b => {
@@ -962,9 +997,10 @@ function registerLearner(app, deps) {
       };
 
       res.json({
-        symbol, interval, direction,
-        call: `Price will be ${r.up ? "ABOVE" : "BELOW"} ${r.price} at ${new Date(rec.resolvesAt).toISOString()}`,
-        confidencePct: +(r.confidence * 100).toFixed(1),
+        symbol, interval, direction: fin.direction,
+        modelDirection: direction, decidedBy: fin.decidedBy, modelConfidencePct: +(r.confidence * 100).toFixed(1),
+        call: `Price will be ${fin.direction === "UP" ? "ABOVE" : "BELOW"} ${r.price} at ${new Date(rec.resolvesAt).toISOString()}`,
+        confidencePct: fin.confidencePct,
         grade,
         directionAccuracy,
         reversal: r.rev.info,
@@ -972,6 +1008,7 @@ function registerLearner(app, deps) {
         priceSource: r.priceSource,
         priceFetchedAt: new Date(r.priceFetchedAt).toISOString(),
         priceWarning: r.priceWarning,
+        kalshi,
         askedAt: new Date(now).toISOString(),
         resolvesAt: new Date(rec.resolvesAt).toISOString(),
         dataTimestamp: new Date(r.last.t).toISOString(),
