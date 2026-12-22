@@ -11,7 +11,7 @@
 //
 // For every prediction made while a Kalshi round is open it remembers (forever):
 //   - the call, confidence, BTC price, Kalshi target, Up % / Down % at that moment, time left in the round,
-//     drops into 30-40% so far, every strategy signal with its reason, and the reversal chance with its factors
+//     times each side went above 40% and came back down to 30-40% so far, every strategy signal with its reason, and the reversal chance with its factors
 // When that round settles it grades it: WIN if the bot's direction is the side Kalshi settled at 100%, else LOSS, and
 // writes down WHY: the advantages it had (signals that pointed at the real winner) and the mistakes it made
 // (signals it followed that pointed the wrong way, going with or against the Kalshi favorite, ignoring a high
@@ -308,7 +308,7 @@ function explain(rec) {
     if (won && rec.reversalPct < 50) advantages.push(`Reversal chance was low (${rec.reversalPct}%) and it held`);
   }
   if (rec.upDipsSoFar || rec.downDipsSoFar) {
-    const note = `Before the call this round, Up had dropped to 30-40% ${rec.upDipsSoFar} times and Down ${rec.downDipsSoFar} times`;
+    const note = `Before the call this round, Up had gone above 40% and come back down to 30-40% ${rec.upDipsSoFar} times, Down ${rec.downDipsSoFar} times`;
     (won ? advantages : mistakes).push(note);
   }
   if (rec.targetDirection && rec.kalshiTarget != null) {

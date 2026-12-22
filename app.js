@@ -297,10 +297,10 @@ function kalshiHtml(k) {
   const L = k.live;
   const liveHtml = L ? `<p>Market at the moment of this prediction (${e(new Date(L.readAt).toLocaleTimeString())}):<br>
       Up ${e(L.upPct)}% · Down ${e(L.downPct)}%${L.target != null ? ` · target $${e(L.target)}` : ""}<br>
-      <small>Round ends ${e(t(L.closeTime))}. So far this round: Up dropped to 30-40% ${e(L.upTimesDroppedTo30to40SoFar ?? 0)} times, Down ${e(L.downTimesDroppedTo30to40SoFar ?? 0)} times.</small></p>`
+      <small>Round ends ${e(t(L.closeTime))}. So far this round, went above 40% and came back down to 30-40%: Up ${e(L.upTimesDroppedTo30to40SoFar ?? 0)} times, Down ${e(L.downTimesDroppedTo30to40SoFar ?? 0)} times.</small></p>`
     : `<p><small>No open Kalshi round right now.</small></p>`;
-  const side = (name, s) => `${name}: dropped to 30-40% in ${e(s.roundsItDroppedTo30to40)} rounds, flipped and won ${e(s.flips)}` +
-    (s.flipPctWhenItDropped != null ? ` (${e(s.flipPctWhenItDropped)}% of the rounds it dropped)` : "") +
+  const side = (name, s) => `${name}: came back down to 30-40% in ${e(s.roundsItDroppedTo30to40)} rounds, still won ${e(s.flips)}` +
+    (s.flipPctWhenItDropped != null ? ` (${e(s.flipPctWhenItDropped)}% of those rounds)` : "") +
     (s.flipPctOfAllRounds != null ? ` · ${e(s.flipPctOfAllRounds)}% of all rounds` : "");
   const C = k.call, TC = k.targetCall;
   const callHtml = C ? `<div class="kalshi-call">Kalshi call: <b>${e(C.direction)}</b> · ${e(C.chancePct)}% chance BTC finishes ${C.direction === "UP" ? "at or above" : "below"} ${TC && TC.target != null ? "$" + e(TC.target) : "the target"}</div>
@@ -312,8 +312,8 @@ function kalshiHtml(k) {
       (tr.byChance && tr.byChance.length ? ` · ${tr.byChance.map(b => `${e(b.band)} calls won ${e(b.wonPct)}% (${e(b.calls)})`).join(", ")}` : "") + `</small></p>` : "";
   const st = k.lastHour.stats;
   const rows = k.lastHour.rounds.filter(r => r.winner).map(r => `<li><b>${e(t(r.openTime))}-${e(t(r.closeTime))}</b> · ${e(r.winner)} won<br>
-      Up dropped to 30-40% ${e(r.upTimesDroppedTo30to40)} times (lowest ${e(r.upLowestPct ?? "?")}%)${r.upFlipped ? " · <b>Up flipped</b>" : ""}<br>
-      Down dropped to 30-40% ${e(r.downTimesDroppedTo30to40)} times (lowest ${e(r.downLowestPct ?? "?")}%)${r.downFlipped ? " · <b>Down flipped</b>" : ""}
+      Up came back down to 30-40% ${e(r.upTimesDroppedTo30to40)} times (lowest ${e(r.upLowestPct ?? "?")}%)${r.upFlipped ? " · <b>Up flipped</b>" : ""}<br>
+      Down came back down to 30-40% ${e(r.downTimesDroppedTo30to40)} times (lowest ${e(r.downLowestPct ?? "?")}%)${r.downFlipped ? " · <b>Down flipped</b>" : ""}
       ${r.source === "minute data" || r.source === "partial" ? "<br><small>From 1-minute data</small>" : ""}</li>`).join("");
   return box(`${callHtml}${trHtml}${liveHtml}
     <p><b>Last hour (${e(st.finishedRounds)} finished rounds)</b><br>
@@ -321,7 +321,7 @@ function kalshiHtml(k) {
       <small>${side("Down", st.down)}</small></p>
     ${rows ? `<ul class="why">${rows}</ul>` : "<p><small>No finished rounds in the last hour yet.</small></p>"}
     ${kalshiLearnHtml(k.learning)}
-    <p><small>${e(k.priceMeaning)} ${e(k.flipMeaning)}</small></p>`);
+    <p><small>${e(k.priceMeaning)} ${e(k.countMeaning || "")} ${e(k.flipMeaning)}</small></p>`);
 }
 (function () {
   const css = document.createElement("style");
