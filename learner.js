@@ -871,6 +871,21 @@ async function kalshiFor(symbol) {
 // from it. For BTC/USD during a Kalshi round, the shown call is the learned call ONLY once it has proven better than the
 // model on real Kalshi results; otherwise the model's call is shown unchanged. The model, its scoreboard log and its
 // existing learning always keep the model's own call.
+// The same rules behind "Analyze market" and "Scan all timeframes" (engine.js), run on real candles for each timeframe
+// at the moment of a Kalshi prediction, so those readings are part of what it learns from.
+async function analyzerReadings(deps, symbol) {
+  const { analyze } = require("./engine");
+  const one = async tf => {
+    try {
+      const res = analyze(await deps.getCandles(symbol, tf), { interval: tf });
+      if (!res.ok || res.stale) return [tf, null];
+      return [tf, { direction: res.direction, vote: res.direction === "BUY" ? 1 : res.direction === "SELL" ? -1 : 0 }];
+    } catch (_) { return [tf, null]; }
+  };
+  const all = Promise.all(["1min", "5min", "15min", "30min", "1h"].map(one)).then(Object.fromEntries);
+  return Promise.race([all, new Promise(res => setTimeout(() => res(null), 5000))]);
+}
+
 async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol) {
   const fallback = { direction, confidencePct: +(r.confidence * 100).toFixed(1), decidedBy: "model" };
   if (!kalshi || !kalshi.live) return fallback;
@@ -880,6 +895,8 @@ async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol)
     // Kalshi target call: chance BTC finishes above Kalshi's target (distance, time left, real 1-minute volatility).
     const tc = await Promise.race([kl.targetCall({ deps, symbol, price: r.price, L: kalshi.live, now }), new Promise(res => setTimeout(() => res({ available: false, reason: "Volatility read timed out." }), 4000))]);
     kalshi.targetCall = tc;
+    r.analyzers = await analyzerReadings(deps, symbol);
+    kalshi.analyzers = r.analyzers;
     // History pattern model for the all-in verdict (kalshi-brain.js): trained on real past 15-min BTC windows.
     const L = kalshi.live, mLeft = L.closeTime ? (Date.parse(L.closeTime) - now) / 60e3 : null;
     const brain = L.target != null && mLeft > 0

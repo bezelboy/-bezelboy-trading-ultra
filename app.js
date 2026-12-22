@@ -280,7 +280,7 @@ function kalshiLearnHtml(L) {
   const rec = L.graded ? `Record on Kalshi: ${e(L.wins)} wins, ${e(L.losses)} losses (${e(L.winRatePct)}%).` +
     (L.learnedLeanJudged ? ` Learned lean right ${e(L.learnedLeanRightPct)}% of ${e(L.learnedLeanJudged)}.` : "") : "";
   const list = (arr, label) => arr && arr.length ? `<br><small><b>${label}:</b> ${arr.map(e).join("; ")}</small>` : "";
-  const recent = (L.recent || []).map(x => `<li><b>${e(x.outcome)}</b> · called ${e(x.direction)}${x.decidedBy === "learned" ? " (learned call)" : ""}, ${e(x.winner)} won${x.allInOutcome ? ` · all-in said ${e(x.allInDirection)} (${e(x.allInOutcome === "WIN" ? "right" : "wrong")})` : ""} · ${e(new Date(x.askedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }))}` +
+  const recent = (L.recent || []).map(x => `<li><b>${e(x.outcome)}</b> · called ${e(x.direction)}${x.decidedBy === "learned" ? " (learned call)" : ""}, ${e(x.winner)} won${x.allInOutcome ? ` · all-in said ${e(x.allInDirection)} ${x.allInUpPct != null ? `(${e(Math.max(x.allInUpPct, 100 - x.allInUpPct))}%) ` : ""}- ${e(x.allInOutcome === "WIN" ? "right" : "wrong")}` : ""}${x.minutesLeftWhenCalled != null ? ` · ${e(x.minutesLeftWhenCalled)} min left` : ""} · ${e(new Date(x.askedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }))}` +
     (x.why ? list(x.why.advantages, "Advantages") + list(x.why.mistakes, "Mistakes") : "") + `</li>`).join("");
   const dec = L.decision && L.decision.reason ? `<br><small><b>${e(L.decision.reason)}</b></small>` : "";
   return `<p><b>Kalshi learning</b>${dec}<br><small>${lean}</small>${rec ? `<br><small>${rec}</small>` : ""}</p>
@@ -316,8 +316,14 @@ function kalshiHtml(k) {
       Down came back into 30-40% ${e(r.downTimesDroppedTo30to40)} times (lowest ${e(r.downLowestPct ?? "?")}%)${r.downFlipped ? " · <b>Down flipped</b>" : ""}
       ${r.source === "minute data" || r.source === "partial" ? "<br><small>From 1-minute data</small>" : ""}</li>`).join("");
   const AI = k.allIn, AR = k.learning && k.learning.allInRecord;
-  const allInHtml = AI ? `<div class="kalshi-allin"><div class="kalshi-call">All-in verdict: <b>${e(AI.direction)}</b> · ${e(AI.chancePct)}%</div>
-      <small>${e(AI.text)}</small>
+  const TR = AI && AI.trackRecordAtThisLevel;
+  const allInHtml = AI ? `<div class="kalshi-allin"><div class="kalshi-call">All-in verdict: <b>${e(AI.direction)}</b> · ${e(AI.chancePct)}% chance</div>
+      ${AI.closeTime ? `<div class="kalshi-timer-row">Round ends in <b class="kalshi-timer" data-close="${e(AI.closeTime)}">--:--</b> · called with ${e(AI.minutesLeft)} min left</div>` : ""}
+      <small>${e(AI.text)}</small><br>
+      <small><b>Its record at this level:</b> ${TR && TR.calls ? `its ${e(TR.band)} calls have been right ${e(TR.rightPct)}% (${e(TR.calls)} calls)` : `no graded ${e(TR ? TR.band : "")} calls yet`}</small><br>
+      ${k.analyzers ? `<small><b>Analyzer / timeframe scan:</b> ${Object.entries(k.analyzers).map(([tf, a]) => `${e(tf)} ${e(a ? a.direction : "no reading")}`).join(" · ")}</small><br>` : ""}
+      ${AI.reversalChancePct != null ? `<small><b>Reversal chance:</b> ${e(AI.reversalChancePct)}% that ${e(AI.aheadNow)} (ahead right now) ends up losing</small><br>` : ""}
+      ${AI.kalshiCrowd ? `<small>Kalshi market right now: Up ${e(AI.kalshiCrowd.upPct)}% / Down ${e(AI.kalshiCrowd.downPct)}% (shown for comparison only, NOT used)</small>` : ""}
       ${(AI.steps || []).length ? `<ul class="why">${AI.steps.map(st => `<li><b>${e(st.step)}:</b> ${e(st.detail)}${st.pushes && st.pushes.length ? `<br><small>${st.pushes.map(x => `${e(x.input)} ${x.pushPts > 0 ? "+" : ""}${e(x.pushPts)} pts`).join(", ")}</small>` : ""}</li>`).join("")}</ul>` : ""}
       ${AI.biggestPushes && AI.biggestPushes.length ? `<small>Biggest learned pushes: ${AI.biggestPushes.map(x => `${e(x.input)} ${x.pushPts > 0 ? "+" : ""}${e(x.pushPts)} pts toward Up`).join(", ")}</small><br>` : ""}
       <small><b>All-in record:</b> ${AR && AR.graded ? `${e(AR.right)} right, ${e(AR.wrong)} wrong (${e(AR.rightPct)}%)${AR.graded > 100 ? ` · last 100: ${e(AR.last100RightPct)}%` : ""}` : "no graded rounds yet"}</small></div>` : "";
@@ -334,8 +340,17 @@ function kalshiHtml(k) {
 }
 (function () {
   const css = document.createElement("style");
-  css.textContent = `.kalshi-allin{border-bottom:1px solid var(--line);padding-bottom:8px;margin-bottom:6px}.kalshi-call{font-size:17px;margin:6px 0 2px}.kalshi{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:8px;text-align:left}`;
+  css.textContent = `.kalshi-timer-row{font-size:13px;margin:2px 0 4px}.kalshi-timer{color:var(--accent)}.kalshi-allin{border-bottom:1px solid var(--line);padding-bottom:8px;margin-bottom:6px}.kalshi-call{font-size:17px;margin:6px 0 2px}.kalshi{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:8px;text-align:left}`;
   document.head.appendChild(css);
+  // Live countdown for every Kalshi round timer on the page.
+  setInterval(() => {
+    document.querySelectorAll(".kalshi-timer").forEach(el => {
+      const ms = Date.parse(el.dataset.close) - Date.now();
+      if (!(ms > 0)) { el.textContent = "round over"; return; }
+      const m = Math.floor(ms / 60e3), sec = Math.floor((ms % 60e3) / 1000);
+      el.textContent = m + ":" + String(sec).padStart(2, "0");
+    });
+  }, 1000);
 })();
 
 if (predictButton) predictButton.addEventListener("click", async () => {
