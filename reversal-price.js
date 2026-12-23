@@ -283,6 +283,35 @@ function learnFrom(log, symbol, interval) {
   return { moveScale, reachScale, nMove: pe.length, nReach: rr.length };
 }
 
+// How often the real end price landed on the expected price, or near it. Counted from finished predictions (real prices).
+// "Directly on" = within $1. "Within $50" includes those; higher / lower = where the real price ended. BTC/USD only
+// (dollar distances mean nothing across different markets).
+function hitsFor(log, symbol, interval) {
+  if (symbol !== "BTC/USD") return null;
+  const d = log.filter(p => p.symbol === symbol && p.interval === interval && p.pe && Number.isFinite(p.pe.price) && Number.isFinite(p.exitPrice) && (p.outcome === "WIN" || p.outcome === "LOSS" || p.outcome === "DRAW"));
+  const n = d.length, gap = d.map(p => +(p.exitPrice - p.pe.price).toFixed(2));
+  const count = test => { const c = gap.filter(test).length; return { count: c, pct: n ? +((c / n) * 100).toFixed(1) : null }; };
+  return {
+    tested: n, direct: count(g => Math.abs(g) <= 1), exact: count(g => g === 0), within50: count(g => Math.abs(g) <= 50),
+    higher50: count(g => g > 1 && g <= 50), lower50: count(g => g < -1 && g >= -50), farther: count(g => Math.abs(g) > 50),
+    within100: count(g => Math.abs(g) <= 100), higher100: count(g => g > 1 && g <= 100), lower100: count(g => g < -1 && g >= -100)
+  };
+}
+
+// The same counts for the reversal price: how close the furthest point price really went (the high for an UP call, the
+// low for a DOWN call) came to the named reversal price. Only predictions that saved that point can be counted.
+function reversalHitsFor(log, symbol, interval) {
+  if (symbol !== "BTC/USD") return null;
+  const d = log.filter(p => p.symbol === symbol && p.interval === interval && p.rp && Number.isFinite(p.rp.price) && Number.isFinite(p.rp.turnedAt));
+  const n = d.length, gap = d.map(p => +(p.rp.turnedAt - p.rp.price).toFixed(2));
+  const count = test => { const c = gap.filter(test).length; return { count: c, pct: n ? +((c / n) * 100).toFixed(1) : null }; };
+  return {
+    tested: n, direct: count(g => Math.abs(g) <= 1), exact: count(g => g === 0), within50: count(g => Math.abs(g) <= 50),
+    higher50: count(g => g > 1 && g <= 50), lower50: count(g => g < -1 && g >= -50), farther: count(g => Math.abs(g) > 50),
+    within100: count(g => Math.abs(g) <= 100), higher100: count(g => g > 1 && g <= 100), lower100: count(g => g < -1 && g >= -100)
+  };
+}
+
 // Does the end-price estimate beat "price just stays where it was" on THIS market's finished predictions?
 function verdictFor(log, symbol, interval) {
   const d = log.filter(p => p.symbol === symbol && p.interval === interval && p.pe && p.pe.errPct != null);
@@ -331,6 +360,7 @@ function check(p, cs) {
   const up = p.direction === "UP";
   const reached = up ? Math.max(...win.map(c => c.h)) >= rp.lo : Math.min(...win.map(c => c.l)) <= rp.hi;
   rp.reached = reached;
+  rp.turnedAt = up ? Math.max(...win.map(c => c.h)) : Math.min(...win.map(c => c.l));   // the furthest price went before the end
   rp.turnedAfter = reached ? (up ? p.exitPrice < rp.price : p.exitPrice > rp.price) : null; // closed back on the near side of the level
   if (rp.fail) rp.failInBand = (p.outcome === "LOSS") ? (p.exitPrice >= rp.fail[0] && p.exitPrice <= rp.fail[1]) : null;
 }
@@ -357,4 +387,4 @@ function summary(log) {
   };
 }
 
-module.exports = { compute, recent, rerank, learnFrom, verdictFor, endPrice, check, summary };
+module.exports = { compute, recent, rerank, learnFrom, hitsFor, reversalHitsFor, verdictFor, endPrice, check, summary };

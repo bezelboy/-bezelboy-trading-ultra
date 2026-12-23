@@ -782,10 +782,12 @@ async function predictLive(deps, symbol, interval, opts = {}) {
       } catch (_) {}
       let c1 = null;
       try { c1 = await deps.getCandles(symbol, "1min", 1500, 30e3); } catch (_) {}
+      rp.hits = revprice.reversalHitsFor(log, symbol, interval);
       try { rp.recentMarket = revprice.recent({ tf: mk.closed, c1, rp }); } catch (_) { rp.recentMarket = { available: false, reason: "Could not be counted right now." }; }
       try {
         rp.expectedEnd = revprice.endPrice({ candles: mk.closed, price, up, conf: confidence, scale: lrn.moveScale });
         rp.expectedEnd.scoreboardCheck = revprice.verdictFor(log, symbol, interval);
+        rp.expectedEnd.hits = revprice.hitsFor(log, symbol, interval);
       } catch (_) { rp.expectedEnd = { available: false, reason: "Could not be worked out right now." }; }
     }
     if (rev.info) rev.info.priceLevels = rp;
