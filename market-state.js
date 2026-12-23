@@ -143,7 +143,7 @@
     const row = (name, x) => `<br><b>${esc(name)}:</b> out of ${esc(h.tested)} tested, ${esc(x.count)} right and ${esc(h.tested - x.count)} wrong (${esc(x.pct)}% right)`;
     const side = (up, down) => `<br>&nbsp;&nbsp;higher ${esc(up.count)} (${esc(up.pct)}%) · lower ${esc(down.count)} (${esc(down.pct)}%)`;
     return row("Direct (within $1)", h.direct) + row("Exact to the cent", h.exact) + row("Within $50", h.within50) + side(h.higher50, h.lower50) +
-      row("Within $100", h.within100) + side(h.higher100, h.lower100);
+      row("Within $25", h.within25) + side(h.higher25, h.lower25);
   }
 
   function endSection(e) {

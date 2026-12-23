@@ -294,7 +294,7 @@ function hitsFor(log, symbol, interval) {
   return {
     tested: n, direct: count(g => Math.abs(g) <= 1), exact: count(g => g === 0), within50: count(g => Math.abs(g) <= 50),
     higher50: count(g => g > 1 && g <= 50), lower50: count(g => g < -1 && g >= -50), farther: count(g => Math.abs(g) > 50),
-    within100: count(g => Math.abs(g) <= 100), higher100: count(g => g > 1 && g <= 100), lower100: count(g => g < -1 && g >= -100)
+    within25: count(g => Math.abs(g) <= 25), higher25: count(g => g > 1 && g <= 25), lower25: count(g => g < -1 && g >= -25)
   };
 }
 
@@ -308,7 +308,7 @@ function reversalHitsFor(log, symbol, interval) {
   return {
     tested: n, direct: count(g => Math.abs(g) <= 1), exact: count(g => g === 0), within50: count(g => Math.abs(g) <= 50),
     higher50: count(g => g > 1 && g <= 50), lower50: count(g => g < -1 && g >= -50), farther: count(g => Math.abs(g) > 50),
-    within100: count(g => Math.abs(g) <= 100), higher100: count(g => g > 1 && g <= 100), lower100: count(g => g < -1 && g >= -100)
+    within25: count(g => Math.abs(g) <= 25), higher25: count(g => g > 1 && g <= 25), lower25: count(g => g < -1 && g >= -25)
   };
 }
 
