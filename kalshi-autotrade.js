@@ -89,6 +89,15 @@ function missing() {
   return m;
 }
 async function kalshi(method, p, body, acct = mode()) {
+  for (let i = 0; ; i++) {
+    try { return await kalshiOnce(method, p, body, acct); }
+    catch (e) {
+      if (method !== "GET" || e.status !== 429 || i >= 3) throw e;
+      await new Promise(r => setTimeout(r, 1000 * 2 ** i));
+    }
+  }
+}
+async function kalshiOnce(method, p, body, acct) {
   const ts = String(Date.now()), key = privateKey(acct);
   const msg = Buffer.from(ts + method + API + p.split("?")[0]);
   const sig = key.asymmetricKeyType === "ed25519"
@@ -335,17 +344,36 @@ function pinOk(req, res) {
   return false;
 }
 // Money left in each account (read from Kalshi, kept 10 seconds) and the bot's own profit or loss on it.
-const seen = {};
+const seen = {}, good = {}, reading = {}, lastRead = {};
+// Kalshi allows one balance read a second per account. Every part of the bot reads through here: a reading under
+// 10 seconds old is reused, simultaneous requests share one call, and calls are spaced at least 1.1 seconds apart.
+function readBalance(acct) {
+  const g = good[acct];
+  if (g && Date.now() - g.at < 10e3) return Promise.resolve(g.j);
+  if (!reading[acct]) reading[acct] = (async () => {
+    const wait = lastRead[acct] != null ? lastRead[acct] + 1100 - performance.now() : 0;
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+    try {
+      const j = await kalshi("GET", "/portfolio/balance", null, acct);
+      good[acct] = { at: Date.now(), j };
+      return j;
+    } finally { lastRead[acct] = performance.now(); delete reading[acct]; }
+  })();
+  return reading[acct];
+}
 async function balanceOf(acct) {
   if (!creds(acct).id || !creds(acct).pem) return { balance: null, why: acct === "demo" ? "add KALSHI_DEMO_KEY_ID and KALSHI_DEMO_PRIVATE_KEY on Render" : "no real account key on Render" };
   const c = seen[acct];
   if (c && Date.now() - c.at < 10e3) return c.v;
   let v;
   try {
-    const j = await kalshi("GET", "/portfolio/balance", null, acct);
+    const j = await readBalance(acct);
     const n = j.balance_dollars != null ? Number(j.balance_dollars) : Number(j.balance) / 100;
     v = Number.isFinite(n) ? { balance: cents(n) } : { balance: null, why: "Kalshi sent no balance" };
-  } catch (e) { v = { balance: null, why: e.message }; }
+  } catch (e) {
+    // Busy is not a bad key: keep showing the last real balance.
+    v = e.status === 429 ? (c && c.v.balance != null ? c.v : { balance: null, why: "Kalshi is busy, trying again shortly" }) : { balance: null, why: e.message };
+  }
   seen[acct] = { at: Date.now(), v };
   return v;
 }
@@ -398,8 +426,8 @@ function register(app, opts) {
     if (lim != null && per > lim) return res.status(400).json({ error: "Amount per trade can't be more than the daily loss limit." });
     const high = Number(req.body.exitHigh), low = Number(req.body.exitLow);
     if (!(high >= 1 && high <= 100 && low >= 1 && low <= 100 && low < high)) return res.status(400).json({ error: "Cash-out numbers must be 1% to 100%, with the low one under the high one." });
-    try { await kalshi("GET", "/portfolio/balance"); }
-    catch (e) { return res.status(400).json({ error: `Kalshi (${mode()}) did not accept the key: ${e.message}` }); }
+    try { await readBalance(mode()); }
+    catch (e) { return res.status(400).json({ error: e.status === 429 ? "Kalshi is busy (too many requests). Wait a minute and tap Start again." : `Kalshi (${mode()}) did not accept the key: ${e.message}` }); }
     S.perTrade = per; S.dailyLimit = lim; S.exitHigh = high; S.exitLow = low; S.enabled = true; S.note = "Running."; save();
     res.json(await status());
   });
@@ -412,8 +440,10 @@ function register(app, opts) {
     const name = to === "live" ? "Real" : "Demo";
     if (!creds(to).id || !creds(to).pem) return res.status(400).json({ error: `No ${name} key on Render yet, so it did not switch.` });
     if (to === "live" && !(UP_URL && UP_TOKEN)) return res.status(400).json({ error: "Upstash variables are needed for real money, so it did not switch." });
-    try { await kalshi("GET", "/portfolio/balance", null, to); }
-    catch (e) { return res.status(400).json({ error: `Kalshi did not accept the ${name} key, so it did not switch: ${e.message}` }); }
+    try { await readBalance(to); }
+    catch (e) {   // busy: switch anyway (it stays paused, and Start checks the key again)
+      if (e.status !== 429) return res.status(400).json({ error: `Kalshi did not accept the ${name} key, so it did not switch: ${e.message}` });
+    }
     stop("Paused to switch accounts.");
     for (let i = 0; busy && i < 150; i++) await new Promise(r => setTimeout(r, 100));   // let a trade in progress finish first
     if (busy) return res.status(409).json({ error: "The bot is paused but still finishing a step. Tap the switch again." });
