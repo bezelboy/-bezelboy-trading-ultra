@@ -69,6 +69,8 @@
     <div id="atTimer" class="result" style="display:none"></div>
     <div id="atNow" class="result"><strong>Current trade</strong><p>Loading…</p></div>
     <button id="atCash" class="primary">Cash out now</button>
+    <button id="atWhen" class="primary">When do I win?</button>
+    <div id="atWhenBox" class="result" style="display:none"></div>
     <div id="atOut" class="result" aria-live="polite"><strong>Auto trading</strong><p>Loading balances…</p></div>`;
   anchor.after(el);
   const $ = id => document.getElementById(id);
@@ -218,9 +220,33 @@
   // Paper test lab: pretend bets the bot makes by itself, kept in its learner.
   function labHtml(l) {
     if (!l) return "";
-    const rows = l.setups.map(x => `<li><b>${e(x.name)}</b>${l.best === x.id ? " ⭐" : ""}<br>${x.bets ? `${e(x.wins)} won of ${e(x.bets)} (${e(x.winPct)}%) · ${e(signed(x.profit))} on ${e(money(x.spent))}${x.proven ? " · proven profit so far" : ""}` : "no finished bets yet"}</li>`).join("");
-    return `<p><b>Paper test lab</b> (pretend ${e(money(l.stake))} bets at real Kalshi prices, ${e(l.rounds)} round(s))<br>${l.picks && l.picks.graded ? `<small>Its picks, now part of what the bot learns: ${e(l.picks.wins)} right, ${e(l.picks.losses)} wrong (${e(l.picks.winRatePct)}%).</small><br>` : ""}<small>${l.best ? "⭐ = best return so far." : `Too early to pick a winner: each needs ${e(l.needed)} bets.`}</small></p><ul class="why">${rows}</ul>`;
+    const ranked = [...l.setups].sort((a, b) => (b.returnPct ?? -1e9) - (a.returnPct ?? -1e9));
+    const top = ranked[0] && ranked[0].bets ? ranked[0] : null;
+    const rows = ranked.map(x => `<li><b>${e(x.name)}</b>${l.best === x.id ? " ⭐" : ""}<br>${x.bets ? `${e(x.wins)} won of ${e(x.bets)} (${e(x.winPct)}%) · ${e(signed(x.profit))} on ${e(money(x.spent))}${x.proven ? " · proven profit so far" : ""}` : "no finished bets yet"}</li>`).join("");
+    return `<p><b>Paper test lab</b> (pretend ${e(money(l.stake))} bets at real Kalshi prices, ${e(l.rounds)} round(s))<br>${l.picks && l.picks.graded ? `<small>Its picks, now part of what the bot learns: ${e(l.picks.wins)} right, ${e(l.picks.losses)} wrong (${e(l.picks.winRatePct)}%).</small><br>` : ""}<small>${l.best ? "⭐ = best return so far." : `Too early to pick a winner: each needs ${e(l.needed)} bets.`}</small></p>${top ? `<p><small>Best per dollar so far: <b>${e(top.name)}</b> (${e(signed(top.profit))} from ${e(top.bets)} bet(s))${top.bets < l.needed ? ". Too early to trust." : top.returnPct > 0 ? "" : ". Still losing money."}</small></p>` : ""}<ul class="why">${rows}</ul>`;
   }
+  // "When do I win?": loaded only when tapped, so the screen does not fetch it every few seconds.
+  const whenBtn = $("atWhen"), whenBox = $("atWhenBox");
+  function whenHtml(w) {
+    const line = x => `<li><b>${e(x.name)}</b>: ${e(x.wins)} won of ${e(x.trades)} (${e(x.winPct)}%) · ${e(signed(x.profit))}${x.few ? " · too few to tell" : ""}</li>`;
+    const part = (title, list) => (list.length ? `<p style="margin-bottom:0"><b>${title}</b></p><ul class="why">${list.map(line).join("")}</ul>` : "");
+    const head = `<strong>When do I win? (${w.mode === "live" ? "REAL MONEY" : "practice"})</strong>`;
+    const hand = w.hand.trades ? `<ul class="why">${line(w.hand)}</ul>` : "";
+    if (!w.all.trades) return `${head}<p>No finished bot trades on this account yet.</p>${hand}`;
+    return `${head}<ul class="why">${line(w.all)}</ul>${part("By minute it bought", w.minute)}${part("By price it paid", w.price)}${part("By time of day (your time)", w.hour)}${hand}<p><small>Lines with under ${e(w.few)} trades can be luck. Judge by the money, not only the win %.</small></p>`;
+  }
+  whenBtn.addEventListener("click", async () => {
+    if (whenBox.style.display !== "none") { whenBox.style.display = "none"; whenBtn.textContent = "When do I win?"; return; }
+    whenBox.style.display = ""; whenBtn.textContent = "Close report"; whenBox.textContent = "Loading…";
+    try {
+      let tz = "";
+      try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (_) { }
+      const res = await fetch(`${API_BASE}/api/autotrade/when?tz=${encodeURIComponent(tz)}${chosen ? "&mode=" + chosen : ""}&_=${Date.now()}`, { cache: "no-store" });
+      const w = await res.json();
+      if (!res.ok) throw new Error(w.error || "Not available right now.");
+      whenBox.innerHTML = whenHtml(w);
+    } catch (x) { whenBox.textContent = "Could not load the report: " + x.message; }
+  });
   function show(s) {
     drawBuy(s.buyInOn, s.buyInPct);
     drawSkip(s);
@@ -438,12 +464,12 @@
       if (!r || !a) return tell("The Kalshi round has not loaded yet. Wait a few seconds and tap again.");
       const order = { ticker: r.ticker, mode: a.mode, direction, amount: +$("atHand").value, dailyLimit: $("atNoLim").checked ? null : +$("atLim").value };
       const q = await call("quote", order);
-      if (!q) return alert("NOT bought. " + $("atMsg").textContent);
+      if (!q) return alert("NOT bought. " + $("atMsg").textContent.replace(/^Not done: /, ""));
       const k = q.quote;
       if (!confirm(`${a.mode === "live" ? "REAL MONEY" : "Demo"}: ${k.adding ? "ADD to your" : "buy"} ${direction}${k.adding ? " trade" : ""} at about ${k.pct}%?\n${k.count} contract(s), about ${usd(k.total)} with the fee.${k.over ? "\n" + k.over : ""}`)) return;
       say("Buying…");
       const data = await call("buy", { ...order, seenPct: k.pct });
-      if (!data) return alert("NOT bought. " + $("atMsg").textContent);
+      if (!data) return alert("NOT bought. " + $("atMsg").textContent.replace(/^Not done: /, ""));
       const b = data.bought;
       const text = `${b.adding ? "ADDED" : "BOUGHT"} ${direction}: ${b.filled} contract(s) at ${b.pct}%, ${usd(b.spent)} with the fee.${b.filled < b.of ? ` Only ${b.filled} of ${b.of} were for sale.` : ""}${b.adding ? ` You now hold ${b.count}.` : ""}`;
       say("✅ " + text);

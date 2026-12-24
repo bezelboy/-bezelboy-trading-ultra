@@ -352,6 +352,33 @@ function scorecard(mine) {
   return { trades: done.length, actual: sum(done, "pnl"), held: sum(done, "heldPnl"),
     cashedOut: early.length, cashOutHelped: early.filter(t => t.pnl > t.heldPnl).length, cashOutCost: early.filter(t => t.pnl < t.heldPnl).length };
 }
+// "When do I win?": the bot's finished trades split by when it bought, what it paid and the hour of the day.
+// Real trade records only. Hand buys are counted on their own line. Hours use the phone's time zone.
+const FEW = 20;   // under this many trades a line says too little to act on
+function whenWin(mine, tz) {
+  let hourFmt;
+  const make = zone => new Intl.DateTimeFormat("en-US", { timeZone: zone, hour: "2-digit", hourCycle: "h23" });
+  try { hourFmt = make(tz || "America/Detroit"); } catch (_) { hourFmt = make("America/Detroit"); }
+  const done = mine.filter(t => t.status === "settled" && Number.isFinite(t.pnl));
+  const bot = done.filter(t => !t.manual);
+  const row = (name, list) => {
+    const wins = list.filter(t => t.pnl > 0).length, profit = cents(list.reduce((a, t) => a + t.pnl, 0));
+    const spent = cents(list.reduce((a, t) => a + t.cost + t.fee, 0));
+    return { name, trades: list.length, wins, winPct: list.length ? +(100 * wins / list.length).toFixed(1) : null, profit, spent,
+      returnPct: spent ? +(100 * profit / spent).toFixed(1) : null, few: list.length < FEW };
+  };
+  // bands: [name, test]. Empty lines are left out.
+  const split = (bands, value) => bands.map(([name, test]) => row(name, bot.filter(t => { const v = value(t); return v != null && test(v); }))).filter(x => x.trades);
+  const minute = t => { const m = (t.at - (Date.parse(t.closeTime) - ROUND_MS)) / 60000; return m >= 0 && m < 15 ? m : null; };
+  const price = t => (t.costPer > 0 ? Math.round(t.costPer * 1000) / 10 : null);
+  const hour = t => +hourFmt.format(new Date(t.at)) % 24;
+  return {
+    all: row("All the bot's trades", bot), hand: row("Your hand buys", done.filter(t => t.manual)), few: FEW,
+    minute: split([["Minutes 0-3", m => m < 3], ["Minutes 3-5", m => m >= 3 && m < 5], ["Minutes 5-8", m => m >= 5 && m < 8], ["Minute 8 or later", m => m >= 8]], minute),
+    price: split([["Under 40¢", p => p < 40], ["40 to 55¢", p => p >= 40 && p < 55], ["55 to 70¢", p => p >= 55 && p < 70], ["70 to 85¢", p => p >= 70 && p < 85], ["85¢ and up", p => p >= 85]], price),
+    hour: split(["12-4 AM", "4-8 AM", "8 AM-12 PM", "12-4 PM", "4-8 PM", "8 PM-12 AM"].map((n, i) => [n, h => Math.floor(h / 4) === i]), hour)
+  };
+}
 // After a traded round ends: what happened and what changed, from real readings. For a trade that was cashed out
 // early it also works out what holding to the end would have made.
 async function review() {
@@ -828,6 +855,11 @@ function register(app, opts) {
   app.get("/api/autotrade/info", async (req, res) => { if (!(await ready(res))) return; res.json({ mode: mode(), missing: missing() }); });
   // Balances and records can be seen without the PIN (owner's choice). Trading and switching still need it.
   app.get("/api/autotrade/view", async (req, res) => { if (!(await ready(res))) return; res.json(await status()); });
+  app.get("/api/autotrade/when", async (req, res) => {
+    if (!(await ready(res))) return;
+    const acct = req.query.mode === "live" || req.query.mode === "demo" ? req.query.mode : mode();
+    res.json({ mode: acct, ...whenWin(S.trades.filter(t => t.mode === acct), String(req.query.tz || "")) });
+  });
   app.get("/api/autotrade/live", async (req, res) => { if (!(await ready(res))) return; res.json(await liveView()); });
   app.post("/api/autotrade/status", async (req, res) => { if (!pinOk(req, res) || !(await ready(res))) return; res.json(await status()); });
   app.post("/api/autotrade/start", async (req, res) => {
@@ -964,4 +996,4 @@ function register(app, opts) {
   if (exits.unref) exits.unref();
 }
 
-module.exports = { liveRound, exits, register, _test: { tick, sizeFor, feeFor, load, state: () => S, tried } };
+module.exports = { liveRound, exits, register, _test: { whenWin, tick, sizeFor, feeFor, load, state: () => S, tried } };

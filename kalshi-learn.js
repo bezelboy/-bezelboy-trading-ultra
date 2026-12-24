@@ -975,7 +975,13 @@ const LAB_SETUPS = [
   { id: "sure70", name: "Only 70%+ sure, hold to end", minute: 3, sure: 70 },
   { id: "sure80", name: "Only 80%+ sure, hold to end", minute: 3, sure: 80 },
   { id: "check", name: "Price check on, hold to end", minute: 3, check: true },
-  { id: "cash", name: "Buy from minute 3, your cash-outs", minute: 3, cashOut: true }
+  { id: "cash", name: "Buy from minute 3, your cash-outs", minute: 3, cashOut: true },
+  // More skip rules, tried side by side on the same real rounds.
+  { id: "sure60", name: "Only 60%+ sure, hold to end", minute: 3, sure: 60 },
+  { id: "sure65", name: "Only 65%+ sure, hold to end", minute: 3, sure: 65 },
+  { id: "edge5", name: "Price check with 5 points to spare", minute: 3, check: true, margin: 5 },
+  { id: "cheap", name: "Only pay 60¢ or less, hold to end", minute: 3, max: 0.6 },
+  { id: "checksure", name: "Price check + 65%+ sure", minute: 3, check: true, sure: 65 }
 ];
 const LAB_STAKE = 5, LAB_GAP = 0.15, LAB_CALL_MS = 30e3, LAB_PROOF = 100;
 const labFee = (n, p) => Math.ceil(0.07 * n * p * (1 - p) * 100 - 1e-9) / 100;
@@ -1036,7 +1042,8 @@ async function labStep(deps, now = Date.now()) {
         for (const s of due) {
           if (s.sure && !(c.chancePct >= s.sure)) continue;
           // same rule as your Price check button: only buy when the chance beats the price plus the fee
-          if (s.check && !(price.buy != null && c.chancePct > 100 * price.buy + 7 * price.buy * (1 - price.buy))) continue;
+          if (s.check && !(price.buy != null && c.chancePct > 100 * price.buy + 7 * price.buy * (1 - price.buy) + (s.margin || 0))) continue;
+          if (s.max && !(price.buy != null && price.buy <= s.max + 1e-9)) continue;
           if (price.buy == null || price.sell == null || price.buy - price.sell > LAB_GAP + 1e-9 || price.buy >= high - 1e-9) continue;
           if (s.cashOut && price.sell <= low + 1e-9) continue;
           let n = Math.floor(LAB_STAKE / price.buy);
