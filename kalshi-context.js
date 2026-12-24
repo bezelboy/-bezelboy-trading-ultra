@@ -4,6 +4,7 @@
 // learner's lean, the 30-40% come-back counts (this round and per round over the last hour), how many times each side
 // came back and WON or LOST (45 min and 1 hour), the flip rates, which side won recent rounds, time left, and whether
 // BTC is volatile or stable right now.
+// Also its own expected price, reversal price and chart readings from its last pick in the round.
 // Kalshi's current Up / Down percentage is NOT an input.
 // It keeps learning from every result, but only changes a prediction after it has tested better than the prediction
 // without it: at least 50 separate time slots, by 2 standard errors. The push is capped.
@@ -71,6 +72,12 @@ async function collect(deps, symbol, price) {
       if (Number.isFinite(last.allInUpPct)) f.ownAllInThisRound = (last.allInUpPct - 50) / 50;
       if (last.kalshiCallDirection && Number.isFinite(last.kalshiCallChancePct)) f.ownKalshiCallThisRound = (last.kalshiCallDirection === "UP" ? 1 : -1) * (last.kalshiCallChancePct - 50) / 50;
       if (Number.isFinite(last.learnedLeanUpPct)) f.kalshiLearnedLean = (last.learnedLeanUpPct - 50) / 50;
+      // Its expected price, reversal price and chart readings from that pick, so both learners see the same things
+      const vsTarget = p => clamp((p - L.target) / (L.target * 0.002), -1, 1);
+      if (last.expPrice > 0 && L.target > 0) f.ownExpectedPriceVsTarget = vsTarget(last.expPrice);
+      if (last.revLevel > 0 && L.target > 0) f.ownReversalPriceVsTarget = vsTarget(last.revLevel);
+      const charts = Object.values(last.analyzers || {}).filter(a => a && a.vote);
+      if (charts.length) f.ownChartReadings = charts.reduce((t, a) => t + a.vote, 0) / charts.length;
     }
     f.comeBacksThisRound = clamp(((L.upTimesDroppedTo30to40SoFar || 0) - (L.downTimesDroppedTo30to40SoFar || 0)) / 3, -1, 1);
     for (const [key, win] of [["45m", snap.last45Min], ["1h", snap.lastHour]]) {

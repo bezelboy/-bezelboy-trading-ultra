@@ -934,6 +934,10 @@ async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol,
     kalshi.analyzers = r.analyzers;
     // History pattern model for the all-in verdict (kalshi-brain.js): trained on real past 15-min BTC windows.
     const L = kalshi.live, mLeft = L.closeTime ? (Date.parse(L.closeTime) - now) / 60e3 : null;
+    // Expected price at the END OF THIS ROUND, for the learners: the same expected move, sized to the time left (price
+    // moves grow with the square root of time). The expected price shown on screen stays as it was.
+    const end = r.rp && r.rp.expectedEnd;
+    r.roundEnd = end && end.available && mLeft > 0 ? +(r.price + (end.expectedPrice - r.price) * Math.sqrt(mLeft * 60e3 / IV_MS[interval])).toFixed(2) : null;
     const brain = L.target != null && mLeft > 0
       ? await Promise.race([require("./kalshi-brain").evaluate({ deps, price: kPrice, target: Number(L.target), minutesLeft: mLeft }), new Promise(res => setTimeout(() => res({ available: false, reason: "History model is still loading." }), 9000))])
       : { available: false, reason: "No Kalshi target this round." };

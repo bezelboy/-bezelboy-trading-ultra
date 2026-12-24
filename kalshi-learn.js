@@ -114,7 +114,7 @@ async function init() {
       const all = records.concat(added);
       // A restarted server starts empty (no updatedAt), so the saved copy always wins then.
       S = !S.updatedAt || String(meta.updatedAt) >= String(S.updatedAt)
-        ? Object.assign(fresh(), meta, { records: all }) : Object.assign(S, { records: all, lab: S.lab || meta.lab });
+        ? Object.assign(fresh(), meta, { records: all }) : Object.assign(S, { records: all, lab: S.lab || meta.lab, inputCheck: S.inputCheck || meta.inputCheck });
       added.forEach((_, i) => dirtyChunks.add(Math.floor((records.length + i) / CHUNK)));
       try { fs.writeFileSync(FILE, JSON.stringify(S)); } catch (_) {}
     }
@@ -324,18 +324,20 @@ function features(rec) {
 }
 // -1..1: how far a price sits above (+) or below (-) the target; 1 means 0.2% of the price or more.
 const vsTarget = (p, target) => (p > 0 && Number(target) > 0 ? clamp((p - target) / (target * 0.002), -1, 1) : 0);
+// Inputs the input check (below) has proven the calls do better without. They are ignored, never deleted.
+const droppedFor = kind => new Set((S.inputCheck && S.inputCheck[kind] && S.inputCheck[kind].dropped) || []);
 function leanUp(f) {
-  let z = 0;
-  for (const [k, v] of Object.entries(f)) z += (S.weights[k] || 0) * v;
+  let z = 0; const off = droppedFor("lean");
+  for (const [k, v] of Object.entries(f)) if (!off.has(k)) z += (S.weights[k] || 0) * v;
   return sig(z);
 }
 
 // Inputs from the rest of the bot (its learned memory, higher timeframe, market state) for the all-in verdict.
 function extraInputs(r) {
   const ms = r.marketState || {}, mv = ms.movement || {}, rp = r.rp && r.rp.available ? r.rp : {};
-  const end = rp.expectedEnd && rp.expectedEnd.available ? rp.expectedEnd : null, lv = rp.mostLikelyReversalPrice || null;
+  const lv = rp.mostLikelyReversalPrice || null;
   return {
-    expPrice: end ? end.expectedPrice : null,
+    expPrice: r.roundEnd ?? null,          // expected price at the end of this Kalshi round (see learner.js)
     revLevel: lv ? lv.price : null,
     revTurn: lv && Number.isFinite(lv.chanceItReachesThisPct) && Number.isFinite(lv.chanceItTurnsHerePct) ? +(lv.chanceItReachesThisPct * lv.chanceItTurnsHerePct / 10000).toFixed(4) : null,
     memoryAdj: r.learnedDir && Number.isFinite(r.learnedDir.adj) ? r.learnedDir.adj : null,
@@ -433,8 +435,9 @@ function allInVerdict(rec, target, brain, prior, L) {
   const a = allInAnchor(rec), f = allInFeatures(rec);
   const z1 = logit(a.p), z2 = z1 + (rec.histZ || 0), z3 = z2 + (rec.modelPriorZ || 0);
   let z = z3;
-  const contrib = [];
+  const contrib = [], off = droppedFor("allIn");
   for (const [k, v] of Object.entries(f)) {
+    if (off.has(k)) continue;
     const c = (S.allInWeights[k] || 0) * v;
     z += c;
     if (Math.abs(c) > 0.02) contrib.push({ input: k, pushPts: r1((sig(z3 + c) - sig(z3)) * 100) });
@@ -477,7 +480,8 @@ function allInVerdict(rec, target, brain, prior, L) {
 function learnAllIn(rec) {
   const f = allInFeatures(rec), y = rec.winner === "UP" ? 1 : 0;
   let z = allInOffset(rec);
-  for (const [k, v] of Object.entries(f)) z += (S.allInWeights[k] || 0) * v;
+  const off = droppedFor("allIn");
+  for (const [k, v] of Object.entries(f)) if (!off.has(k)) z += (S.allInWeights[k] || 0) * v;
   const err = sig(z) - y;
   for (const [k, v] of Object.entries(f)) {
     const wk = S.allInWeights[k] || 0;
@@ -719,7 +723,7 @@ function explain(rec) {
   }
   if (rec.expPrice > 0 && rec.kalshiTarget != null) {
     const side = rec.expPrice >= rec.kalshiTarget ? "UP" : "DOWN";
-    (side === w ? advantages : mistakes).push(`Expected price ${money(rec.expPrice)} was on the ${side} side of the target - ${side === w ? "right" : "wrong"}`);
+    (side === w ? advantages : mistakes).push(`Expected price at round end ${money(rec.expPrice)} was on the ${side} side of the target - ${side === w ? "right" : "wrong"}`);
   }
   if (rec.revLevel > 0) (won ? advantages : mistakes).push(`Most likely reversal price before the call: ${money(rec.revLevel)}`);
   if (rec.flipHist) {
@@ -763,6 +767,93 @@ function learnOne(rec) {
     const st = S.signals["Kalshi favorite"] || (S.signals["Kalshi favorite"] = { pointedRight: 0, pointedWrong: 0 });
     if ((rec.upPct > 50) === (y === 1)) st.pointedRight++; else st.pointedWrong++;
   }
+}
+
+// ---------- input check ----------
+// Replays every graded round in order, the way the bot learned them (predict first, then learn), once with all inputs and
+// once without each input. An input is ignored only if the calls are PROVEN better without it: at least 300 rounds, better
+// by 3 standard errors, and better in both the older and the newer half. Dropped inputs keep being recorded and are
+// tested again every time, so one comes back as soon as removing it no longer proves better.
+const CHECK_MIN = 300, CHECK_WARMUP = 100, CHECK_SE = 3, CHECK_MAX_DROPS = 5, CHECK_EVERY = 24, CHECK_LAST = 3000;
+const KINDS = {
+  lean: { lr: LR, l2: L2, feats: features, offset: () => 0, use: () => true },
+  allIn: { lr: AI_LR, l2: AI_L2, feats: allInFeatures, offset: allInOffset, use: x => !!x.allInDirection }
+};
+function checkRounds(kind) {
+  const K = KINDS[kind], rounds = new Map();
+  for (const x of S.records) {
+    if (!x.winner || !K.use(x)) continue;
+    if (!rounds.has(x.ticker)) rounds.set(x.ticker, []);
+    rounds.get(x.ticker).push({ f: Object.entries(K.feats(x)), o: K.offset(x), y: x.winner === "UP" ? 1 : 0 });
+  }
+  return [...rounds.values()].slice(-CHECK_LAST);
+}
+// One pass without the inputs in `off`: the error of each round (made before learning it) and the weights at the end.
+function replay(kind, rounds, off) {
+  const K = KINDS[kind], w = {}, loss = [];
+  const zOf = x => { let z = x.o; for (const [k, v] of x.f) if (!off.has(k)) z += (w[k] || 0) * v; return z; };
+  for (const round of rounds) {
+    let l = 0;
+    for (const x of round) l -= Math.log(clamp(x.y ? sig(zOf(x)) : 1 - sig(zOf(x)), 0.001, 1));
+    loss.push(l / round.length);
+    for (const x of round) {
+      const err = sig(zOf(x)) - x.y;
+      for (const [k, v] of x.f) if (!off.has(k)) w[k] = clamp((w[k] || 0) - K.lr * (err * v + K.l2 * (w[k] || 0)), -3, 3);
+    }
+  }
+  return { loss, w };
+}
+// How clearly b beats a, in standard errors; 0 unless it is better in both halves.
+function better(a, b) {
+  const d = a.slice(CHECK_WARMUP).map((v, i) => v - b[i + CHECK_WARMUP]), n = d.length;
+  const avg = list => list.reduce((s, v) => s + v, 0) / (list.length || 1), mean = avg(d);
+  if (n < 2 || !(avg(d.slice(0, n >> 1)) > 0) || !(avg(d.slice(n >> 1)) > 0)) return 0;
+  const sd = Math.sqrt(d.reduce((s, v) => s + (v - mean) ** 2, 0) / (n - 1));
+  return sd > 0 ? mean / (sd / Math.sqrt(n)) : 0;
+}
+const breathe = () => new Promise(res => setImmediate(res));    // let the server answer between passes
+async function checkKind(kind) {
+  const rounds = checkRounds(kind);
+  if (rounds.length < CHECK_MIN) return { rounds: rounds.length, needed: CHECK_MIN, tested: 0, dropped: [] };
+  const names = [...new Set(rounds.flatMap(r => r.flatMap(x => x.f.map(([k]) => k))))].filter(k => k !== "bias");
+  const all = replay(kind, rounds, new Set()), off = new Set();
+  let cur = all;
+  while (off.size < CHECK_MAX_DROPS) {
+    let best = null;
+    for (const k of names) {
+      if (off.has(k)) continue;
+      await breathe();
+      const alt = replay(kind, rounds, new Set([...off, k])), t = better(cur.loss, alt.loss);
+      if (t >= CHECK_SE && (!best || t > best.t)) best = { k, t, alt };
+    }
+    if (!best) break;
+    off.add(best.k); cur = best.alt;
+  }
+  return { rounds: rounds.length, needed: CHECK_MIN, tested: names.length, dropped: off.size && better(all.loss, cur.loss) >= CHECK_SE ? [...off] : [] };
+}
+let checking = false;
+async function inputCheck(force) {
+  if (checking || !remoteLoaded) return null;
+  checking = true;
+  try {
+    const have = new Set(S.records.filter(x => x.winner).map(x => x.ticker)).size;
+    if (!force && S.inputCheck && have - S.inputCheck.have < CHECK_EVERY) return S.inputCheck;
+    const out = { checkedAt: new Date().toISOString(), have };
+    for (const kind of Object.keys(KINDS)) {
+      const before = [...droppedFor(kind)].sort().join("|");
+      out[kind] = await checkKind(kind);
+      // The set of ignored inputs changed: rebuild the learned weights the same way they were tested.
+      if ([...out[kind].dropped].sort().join("|") !== before) {
+        const off = new Set(out[kind].dropped), fit = replay(kind, checkRounds(kind), off).w;
+        Object.assign(kind === "lean" ? S.weights : S.allInWeights, fit);
+      }
+      S.inputCheck = { ...S.inputCheck, [kind]: out[kind] };
+    }
+    S.inputCheck = out;
+    save();
+    return out;
+  } catch (e) { console.warn("[input-check]", e.message); return null; }
+  finally { checking = false; }
 }
 
 let resolving = null;
@@ -942,6 +1033,7 @@ function report(limit = 10) {
     bestTime: bestTime(),
     priceMatch: priceGap(),
     paperLab: labReport(),
+    inputCheck: S.inputCheck || { status: "Waiting for its first run (it needs " + CHECK_MIN + " graded rounds)." },
     testLabCalls: tallyOf(S.records.filter(x => x.lab), "kalshiCallOutcome"),
     money: { allIn: moneyRecord("allIn"), kalshi: moneyRecord("kalshi") },
     strongCalls: { atLeastPct: STRONG_PCT, yours: { allIn: strongRecord("allIn", false), kalshi: strongRecord("kalshi", false) },
@@ -991,6 +1083,7 @@ function register(app) {
     started = true;
     init().then(resolveDue);
     setInterval(resolveDue, 30e3);
+    for (const t of [setTimeout(inputCheck, 90e3), setInterval(inputCheck, 3600e3)]) if (t.unref) t.unref();
   }
   app.get("/api/kalshi-learning", async (req, res) => {
     try { await resolveDue(); res.json(report(Math.min(200, +req.query.limit || 20))); }
@@ -1004,4 +1097,4 @@ function lastCall(ticker) {
   return null;
 }
 
-module.exports = { labStart, labStep, labReport, lastCall, addTick, priceGap, offsetFor, register, record, decide, targetCall, forPrediction, resolveDue, report };
+module.exports = { inputCheck, labStart, labStep, labReport, lastCall, addTick, priceGap, offsetFor, register, record, decide, targetCall, forPrediction, resolveDue, report };
