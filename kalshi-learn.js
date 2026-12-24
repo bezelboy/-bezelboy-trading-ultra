@@ -50,6 +50,7 @@ const path = require("path");
 const FILE = path.join(__dirname, "kalshi-learning.json");
 const UP_URL = process.env.UPSTASH_REDIS_REST_URL, UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;
 const KEY = "bezelboy_kalshi_learning", CHUNK = 500;
+const store = require("./store");
 const LR = 0.05, L2 = 0.01;
 
 const sig = z => 1 / (1 + Math.exp(-z));
@@ -71,33 +72,26 @@ try { const j = JSON.parse(fs.readFileSync(FILE, "utf8")); if (j && j.version ==
 
 // ---------- storage ----------
 const dirtyChunks = new Set();
-let saveTimer = null;
 let remoteLoaded = !(UP_URL && UP_TOKEN);   // never upload before the saved copy has been read
 function save(changedIndex) {
   S.updatedAt = new Date().toISOString();
   if (changedIndex != null) dirtyChunks.add(Math.floor(changedIndex / CHUNK));
   try { fs.writeFileSync(FILE, JSON.stringify(S)); } catch (_) {}
   if (!UP_URL || !UP_TOKEN || !remoteLoaded) return;
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    const set = (k, v) => fetch(`${UP_URL}/set/${k}`, { method: "POST", headers: { Authorization: `Bearer ${UP_TOKEN}` }, body: JSON.stringify(v) });
-    try {
-      const { records, ...meta } = S;
-      await set(KEY + "_meta", { ...meta, recordCount: records.length });
-      for (const c of [...dirtyChunks]) {
-        await set(`${KEY}_records_${c}`, records.slice(c * CHUNK, (c + 1) * CHUNK));
-        dirtyChunks.delete(c);
-      }
-    } catch (_) {}
-  }, 2000);
+  store.later("learning", async () => {
+    const { records, ...meta } = S;
+    for (const c of [...dirtyChunks]) {
+      dirtyChunks.delete(c);
+      if (!(await store.put(`${KEY}_records_${c}`, JSON.stringify(records.slice(c * CHUNK, (c + 1) * CHUNK))))) { dirtyChunks.add(c); return false; }
+    }
+    return store.put(KEY + "_meta", JSON.stringify({ ...meta, recordCount: records.length }));
+  }, 120e3);
 }
 async function init() {
   if (remoteLoaded) return;
   const get = async k => {
-    const r = await fetch(`${UP_URL}/get/${k}`, { headers: { Authorization: `Bearer ${UP_TOKEN}` } });
-    const j = await r.json();
-    if (!r.ok || !j || j.error) throw new Error("storage read failed");
-    return typeof j.result === "string" ? JSON.parse(j.result) : null;
+    const saved = await store.get(k);
+    return saved == null ? null : JSON.parse(saved);
   };
   try {
     const meta = await get(KEY + "_meta");
@@ -1201,4 +1195,31 @@ function lastCall(ticker) {
   return null;
 }
 
-module.exports = { sharedView, inputCheck, labStart, labStep, labReport, lastCall, addTick, priceGap, offsetFor, register, record, decide, targetCall, forPrediction, resolveDue, report };
+// Only when room runs short (see health.js): drop the written explanations inside OLD, finished predictions. They were
+// read once, to write the win/loss reason, which is kept. Every prediction, its result, the votes and numbers it learns
+// from, the weights and the scores all stay, so nothing learned is lost. The newest 2,000 are left as they are.
+const KEEP_FULL = 2000;
+function trimOldText() {
+  if (!remoteLoaded) return 0;
+  let n = 0;
+  for (let i = 0; i < S.records.length - KEEP_FULL; i++) {
+    const x = S.records[i];
+    if (!x.winner) continue;
+    let cut = false;
+    for (const s of x.strategies || []) if (s.why) { delete s.why; cut = true; }
+    for (const f of x.reversalFactors || []) if (f.detail) { delete f.detail; cut = true; }
+    if (cut) { n++; save(i); }
+  }
+  return n;
+}
+
+// For the health check: when the last call was saved, how many finished rounds are still not graded, and which
+// improvements are in use right now.
+function health() {
+  const now = Date.now(), last = S.records.length ? S.records[S.records.length - 1].askedAt : null;
+  const overdue = S.records.filter(x => !x.winner && x.closeTime && now - Date.parse(x.closeTime) > 30 * 60e3 && now - Date.parse(x.closeTime) < 48 * 3600e3).length;
+  return { loaded: remoteLoaded, records: S.records.length, learned: S.totals.resolved, lastCallAt: last, overdue,
+    inUse: { slowLearner: !!(S.slow && slowProof().inUse), sixMeasureSize: !sizeCheck().revert, learnedLeanBeatsTargetCall: gate("target").proven } };
+}
+
+module.exports = { trimOldText, health, sharedView, inputCheck, labStart, labStep, labReport, lastCall, addTick, priceGap, offsetFor, register, record, decide, targetCall, forPrediction, resolveDue, report };

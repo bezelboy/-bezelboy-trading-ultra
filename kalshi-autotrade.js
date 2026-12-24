@@ -37,12 +37,11 @@ const tried = {};   // account:ticker -> { askedAt, call, high, waited, holding,
 let chain = Promise.resolve();
 
 // ---------- storage ----------
+const store = require("./store");
 async function load() {
   if (UP_URL && UP_TOKEN) {
-    const r = await fetch(`${UP_URL}/get/${UP_KEY}`, { headers: { Authorization: `Bearer ${UP_TOKEN}` } });
-    if (!r.ok) throw new Error("Upstash read failed");
-    const j = await r.json();
-    if (j.result) S = { ...S, ...JSON.parse(j.result) };
+    const saved = await store.get(UP_KEY);
+    if (saved) S = { ...S, ...JSON.parse(saved) };
   } else {
     try { S = { ...S, ...JSON.parse(fs.readFileSync(FILE, "utf8")) }; } catch (_) {}
   }
@@ -57,12 +56,7 @@ function save() {
   const body = JSON.stringify(S);
   try { fs.writeFileSync(FILE, body); } catch (_) {}
   if (!(UP_URL && UP_TOKEN)) return Promise.resolve(true);
-  chain = chain.then(async () => {
-    try {
-      const r = await fetch(`${UP_URL}/set/${UP_KEY}`, { method: "POST", headers: { Authorization: `Bearer ${UP_TOKEN}` }, body });
-      return r.ok;
-    } catch (_) { return false; }
-  });
+  chain = chain.then(() => store.put(UP_KEY, body));
   return chain;
 }
 

@@ -25,17 +25,15 @@ let loaded = !(UP_URL && UP_TOKEN);   // never learn or upload before the saved 
 async function init() {
   if (loaded) return;
   try {
-    const r = await fetch(`${UP_URL}/get/${KEY}`, { headers: { Authorization: `Bearer ${UP_TOKEN}` } });
-    const j = await r.json();
-    if (!r.ok || !j || j.error) throw new Error("storage read failed");
-    const saved = typeof j.result === "string" ? JSON.parse(j.result) : null;
+    const text = await require("./store").get(KEY);
+    const saved = text == null ? null : JSON.parse(text);
     if (saved && saved.version === 1) S = saved;
     loaded = true;
   } catch (_) { const t = setTimeout(init, 30e3); if (t.unref) t.unref(); }
 }
 function save() {
   try { fs.writeFileSync(FILE, JSON.stringify(S)); } catch (_) {}
-  if (UP_URL && UP_TOKEN && loaded) fetch(`${UP_URL}/set/${KEY}`, { method: "POST", headers: { Authorization: `Bearer ${UP_TOKEN}` }, body: JSON.stringify(S) }).catch(() => {});
+  if (UP_URL && UP_TOKEN && loaded) require("./store").later("context", () => require("./store").put(KEY, JSON.stringify(S)), 60e3);
 }
 const market = interval => S.markets[interval] || (S.markets[interval] = { w: {}, n: 0, tests: [] });
 const pushOf = (w, f) => clamp(Object.entries(f).reduce((a, [k, v]) => a + (w[k] || 0) * v, 0), -CAP, CAP);

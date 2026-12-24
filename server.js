@@ -294,6 +294,8 @@ require("./kalshi-flips").register(app);
 // Kalshi learning (see kalshi-learn.js): every BTC/USD prediction graded on its Kalshi round, why it won or lost,
 // learned from forever. Separate from the bot's own call. Example: /api/kalshi-learning
 require("./kalshi-learn").register(app);
+// Self-check every 15 minutes (see health.js): /api/status
+require("./health").register(app, { getCandles, getLivePrice });
 // All-in verdict's history pattern model (see kalshi-brain.js): trains on real past 15-min BTC windows at startup.
 setTimeout(() => require("./kalshi-brain").train({ getCandles }).catch(() => {}), 5000);
 

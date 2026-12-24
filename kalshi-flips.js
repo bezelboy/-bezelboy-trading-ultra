@@ -46,7 +46,7 @@ async function kget(p) {
 
 // ---------- storage ----------
 try { const j = JSON.parse(fs.readFileSync(FILE, "utf8")); if (j && j.rounds) rounds = j.rounds; } catch (_) {}
-let saveTimer = null;
+const store = require("./store");
 let remoteLoaded = !(UP_URL && UP_TOKEN);
 function save() {
   const list = Object.values(rounds).sort((a, b) => b.closeTime.localeCompare(a.closeTime)).slice(0, KEEP);
@@ -54,19 +54,14 @@ function save() {
   const body = JSON.stringify({ rounds });
   try { fs.writeFileSync(FILE, body); } catch (_) {}
   if (!UP_URL || !UP_TOKEN || !remoteLoaded) return;
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    try { await fetch(`${UP_URL}/set/${UP_KEY}`, { method: "POST", headers: { Authorization: `Bearer ${UP_TOKEN}` }, body }); } catch (_) {}
-  }, 2000);
+  store.later("rounds", () => store.put(UP_KEY, JSON.stringify({ rounds })), 60e3);
 }
 async function loadRemote() {
   if (remoteLoaded) return;
   try {
-    const r = await fetch(`${UP_URL}/get/${UP_KEY}`, { headers: { Authorization: `Bearer ${UP_TOKEN}` } });
-    const j = await r.json();
-    if (!r.ok || !j || j.error) throw new Error("storage read failed");
-    if (j && typeof j.result === "string") {
-      const remote = JSON.parse(j.result);
+    const saved = await store.get(UP_KEY);
+    if (saved != null) {
+      const remote = JSON.parse(saved);
       if (remote && remote.rounds) for (const [k, v] of Object.entries(remote.rounds)) if (!rounds[k] || (!rounds[k].winner && v.winner)) rounds[k] = v;
     }
     remoteLoaded = true;

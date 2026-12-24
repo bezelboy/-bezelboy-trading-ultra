@@ -517,24 +517,20 @@ function trainFor(closed, htf, interval, key) {
 let log = [];
 try { log = JSON.parse(fs.readFileSync(LOG_FILE, "utf8")); } catch (_) {}
 const UP_URL = process.env.UPSTASH_REDIS_REST_URL, UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN, UP_KEY = "bezelboy_learner_log";
-let saveTimer = null;
+const store = require("./store");
 let logLoaded = !(UP_URL && UP_TOKEN);
 function saveLog() {
   try { fs.writeFileSync(LOG_FILE, JSON.stringify(log.slice(-1000))); } catch (_) {}
   if (!UP_URL || !UP_TOKEN || !logLoaded) return;
-  clearTimeout(saveTimer); // optional permanent memory (Upstash Redis), so live learning survives Render restarts
-  saveTimer = setTimeout(async () => {
-    try { await fetch(`${UP_URL}/set/${UP_KEY}`, { method: "POST", headers: { Authorization: `Bearer ${UP_TOKEN}` }, body: JSON.stringify(log.slice(-1000)) }); } catch (_) {}
-  }, 2000);
+  // optional permanent memory (Upstash Redis), so live learning survives Render restarts
+  store.later("learner-log", () => store.put(UP_KEY, JSON.stringify(log.slice(-1000))), 120e3);
 }
 async function loadRemoteLog() {
   if (logLoaded) return;
   try {
-    const r = await fetch(`${UP_URL}/get/${UP_KEY}`, { headers: { Authorization: `Bearer ${UP_TOKEN}` } });
-    const j = await r.json();
-    if (!r.ok || !j || j.error) throw new Error("storage read failed");
-    if (j && typeof j.result === "string") {
-      const arr = JSON.parse(j.result);
+    const saved = await store.get(UP_KEY);
+    if (saved != null) {
+      const arr = JSON.parse(saved);
       // keep the saved history and add anything predicted while it was loading
       if (Array.isArray(arr)) { const have = new Set(arr.map(p => p.id)); log = arr.concat(log.filter(p => !have.has(p.id))); }
     }

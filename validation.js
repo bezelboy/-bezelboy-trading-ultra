@@ -36,21 +36,17 @@ const FILE = path.join(__dirname, "guard-state.json");
 const UP_URL = process.env.UPSTASH_REDIS_REST_URL, UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN, UP_KEY = "bezelboy_guard_state";
 let state = { markets: {} };
 try { const j = JSON.parse(fs.readFileSync(FILE, "utf8")); if (j && j.markets) state = j; } catch (_) {}
-let timer = null;
 function persist() {
   try { fs.writeFileSync(FILE, JSON.stringify(state)); } catch (_) {}
   if (!UP_URL || !UP_TOKEN) return;
-  clearTimeout(timer);
-  timer = setTimeout(async () => {
-    try { await fetch(`${UP_URL}/set/${UP_KEY}`, { method: "POST", headers: { Authorization: `Bearer ${UP_TOKEN}` }, body: JSON.stringify(state) }); } catch (_) {}
-  }, 2000);
+  require("./store").later("guard", () => require("./store").put(UP_KEY, JSON.stringify(state)), 60e3);
 }
 async function init() {
   if (!UP_URL || !UP_TOKEN) return;
   try {
-    const j = await (await fetch(`${UP_URL}/get/${UP_KEY}`, { headers: { Authorization: `Bearer ${UP_TOKEN}` } })).json();
-    if (j && typeof j.result === "string") {
-      const remote = JSON.parse(j.result);
+    const saved = await require("./store").get(UP_KEY);
+    if (saved != null) {
+      const remote = JSON.parse(saved);
       if (remote && remote.markets) for (const k of Object.keys(remote.markets)) if (!state.markets[k]) state.markets[k] = remote.markets[k];
     }
   } catch (_) {}
