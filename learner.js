@@ -911,6 +911,8 @@ async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol,
   const fallback = { direction, confidencePct: +(r.confidence * 100).toFixed(1), decidedBy: "model" };
   if (!kalshi || !kalshi.live) return fallback;
   kalshi.mainInput = r.kalshiInput || null;
+  r.study = watchSummary(now);
+  r.studyRound = watchSummary(now, 17);   // the whole round before, the wait, and now
   try {
     const kl = require("./kalshi-learn");
     await Promise.race([kl.resolveDue(), new Promise(res => setTimeout(res, 3000))]);
@@ -967,6 +969,37 @@ function studyAdd(r, now) {
   if (study.length > 50) study.shift();
 }
 
+// Watching the market while waiting: a real reading of BTC price, volatility, volume and market state every 45
+// seconds. When a Kalshi call is made it is told how those CHANGED over the last few minutes, and the learner finds
+// out from real results what that is worth (kalshi-learn.js; the weights start at 0).
+const watched = [];
+let watching = false;
+async function watchMarket(now = Date.now()) {
+  if (watching) return;
+  watching = true;
+  try {
+    const [c, ms] = await Promise.all([require("./crypto-feeds").getCompositePrice({ symbol: "BTC/USD" }).catch(() => null), blend.fetchSafe("BTC/USD", "15min")]);
+    if (!c) return;
+    watched.push({ at: now, price: c.price, meter: ms ? ms.meter : null, volume: ms && ms.volume ? ms.volume.percentile : null });
+    while (watched.length && now - watched[0].at > 20 * 60e3) watched.shift();
+  } finally { watching = false; }
+}
+// The reading closest to a moment (within 90 seconds), for reviewing a trade.
+function watchedAt(at) {
+  const best = watched.reduce((a, x) => (!a || Math.abs(x.at - at) < Math.abs(a.at - at) ? x : a), null);
+  return best && Math.abs(best.at - at) <= 90e3 ? { price: best.price, meter: best.meter, volume: best.volume } : null;
+}
+// Changes over the last 7 minutes, each scaled to -1..1. null until there are 3 minutes of real readings.
+function watchSummary(now = Date.now(), minutes = 7) {
+  const w = watched.filter(x => now - x.at <= minutes * 60e3);
+  if (w.length < 4) return null;
+  const a = w[0], z = w[w.length - 1];
+  if (z.at - a.at < 3 * 60e3 || now - z.at > 2 * 60e3) return null;
+  const cut = v => Math.max(-1, Math.min(1, v));
+  const change = (k, by) => (Number.isFinite(a[k]) && Number.isFinite(z[k]) ? +cut((z[k] - a[k]) / by).toFixed(3) : null);
+  return { drift: +cut((z.price / a.price - 1) / 0.002).toFixed(3), volatilityShift: change("meter", 30), volumeShift: change("volume", 50), readings: w.length };
+}
+
 function startAutoKalshi(deps) {
   if (String(process.env.KALSHI_AUTO || "").toLowerCase() === "off") return;
   const done = new Set();
@@ -1003,8 +1036,10 @@ function startAutoKalshi(deps) {
 function registerLearner(app, deps) {
   loadRemoteLog();
   startAutoKalshi(deps);
+  const watcher = setInterval(() => watchMarket().catch(() => {}), 45e3);
+  if (watcher.unref) watcher.unref();
   // Auto-trading (kalshi-autotrade.js): off until Start is pressed. Its calls are recorded and learned from like the automatic ones.
-  require("./kalshi-autotrade").register(app, { makeCall: async () => {
+  require("./kalshi-autotrade").register(app, { look: watchedAt, makeCall: async () => {
     const r = await predictLive(deps, "BTC/USD", "15min", { auto: true });
     if (r.stale) return null;
     const kalshi = await kalshiFor("BTC/USD");

@@ -304,6 +304,13 @@ function features(rec) {
     upFlipRate45m: flipFeat(rec.flipHist, "up45"), downFlipRate45m: flipFeat(rec.flipHist, "down45"),
     upFlipRate1h: flipFeat(rec.flipHist, "up60"), downFlipRate1h: flipFeat(rec.flipHist, "down60")
   };
+  // What changed while it was watching before the call (0 weight until learned)
+  f.watchedDrift = Number.isFinite(rec.studyDrift) ? rec.studyDrift : 0;
+  f.watchedVolatilityShift = Number.isFinite(rec.studyVolatilityShift) ? bot * rec.studyVolatilityShift : 0;
+  f.watchedVolumeShift = Number.isFinite(rec.studyVolumeShift) ? bot * rec.studyVolumeShift : 0;
+  f.sinceLastRoundDrift = Number.isFinite(rec.roundDrift) ? rec.roundDrift : 0;
+  f.sinceLastRoundVolatilityShift = Number.isFinite(rec.roundVolatilityShift) ? bot * rec.roundVolatilityShift : 0;
+  f.sinceLastRoundVolumeShift = Number.isFinite(rec.roundVolumeShift) ? bot * rec.roundVolumeShift : 0;
   for (const s of rec.strategies || []) if (s.vote) f["strategy: " + s.name] = s.vote;
   for (const [tf, a] of Object.entries(rec.analyzers || {})) if (a && a.vote) f["analyzer " + tf] = a.vote;
   return f;
@@ -322,6 +329,12 @@ function extraInputs(r) {
     htfBias: Number.isFinite(r.htfBias) ? r.htfBias : null,
     liveMove: mv.direction === "rising" ? 1 : mv.direction === "falling" ? -1 : 0,
     regime: ms.regime || null,
+    roundDrift: r.studyRound ? r.studyRound.drift : null,
+    roundVolatilityShift: r.studyRound ? r.studyRound.volatilityShift : null,
+    roundVolumeShift: r.studyRound ? r.studyRound.volumeShift : null,
+    studyDrift: r.study ? r.study.drift : null,
+    studyVolatilityShift: r.study ? r.study.volatilityShift : null,
+    studyVolumeShift: r.study ? r.study.volumeShift : null,
     volMeter: Number.isFinite(ms.meter) ? ms.meter : null,
     volumePct: ms.volume && Number.isFinite(ms.volume.percentile) ? ms.volume.percentile : null,
     ...outsideInputs(r)

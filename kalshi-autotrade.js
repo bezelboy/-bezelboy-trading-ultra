@@ -24,7 +24,7 @@ const FILE = path.join(__dirname, "kalshi-autotrade.json");
 const envMode = () => (String(process.env.KALSHI_TRADE_MODE || "").trim().toLowerCase() === "live" ? "live" : "demo");
 const blankTotals = () => ({ tested: 0, right: 0, wrong: 0, staked: 0, fees: 0, pnl: 0, cashedHigh: 0, cashedLow: 0 });
 let S = { enabled: false, mode: envMode(), chosen: null, envSeen: null, perTrade: 1, dailyLimit: 1, exitHigh: 100, exitLow: 1, note: "Not started.", trades: [], totals: { demo: blankTotals(), live: blankTotals() } };
-let loaded = false, busy = false, makeCall = null;
+let loaded = false, busy = false, makeCall = null, look = () => null;
 // The account the bot trades: the one picked in the app, otherwise the Render variable.
 const mode = () => S.chosen || envMode();
 const tried = {};   // account:ticker -> { early, lastAt, attempts }
@@ -245,6 +245,36 @@ async function settle() {
   }
 }
 
+// ---------- review ----------
+// After a traded round ends: what happened and what changed, from real readings. For a trade that was cashed out
+// early it also works out what holding to the end would have made.
+async function review() {
+  for (const t of S.trades.filter(x => x.status === "settled" && !x.review && Date.parse(x.closeTime) < Date.now() && creds(x.mode).id)) {
+    try {
+      let result = t.result;
+      if (!result) {
+        const j = await kalshi("GET", `/markets/${t.ticker}`, null, t.mode), res = j.market && j.market.result;
+        if (res !== "yes" && res !== "no") continue;
+        result = res === "yes" ? "UP" : "DOWN";
+      }
+      const a = t.seen, z = look(Date.parse(t.closeTime));
+      const moved = (name, from, to, unit) => (Number.isFinite(from) && Number.isFinite(to) ? `${name} went ${from}${unit} to ${to}${unit}. ` : "");
+      let text = `Round ended ${result}, you were ${t.direction}. `;
+      if (t.exit) {
+        const held_ = cents((result === t.direction ? t.count : 0) - t.cost - t.fee);
+        text += `Cashed out (${t.exit}) for ${t.pnl >= 0 ? "+" : "-"}$${Math.abs(t.pnl).toFixed(2)}; holding would have made ${held_ >= 0 ? "+" : "-"}$${Math.abs(held_).toFixed(2)}. `;
+      }
+      if (a && z) {
+        const d = cents(z.price - a.price);
+        text += `Bitcoin ${d >= 0 ? "rose" : "fell"} $${Math.abs(d).toFixed(2)} from when it bought. ` +
+          moved("Volatility", a.meter, z.meter, "/100") + moved("Volume", a.volume, z.volume, "/100");
+      }
+      t.review = text.trim();
+      save();
+    } catch (_) {}
+  }
+}
+
 // ---------- one trade ----------
 async function place(call, market) {
   const t = tried[`${mode()}:${call.ticker}`];
@@ -273,7 +303,7 @@ async function place(call, market) {
   const id = `bb-${call.ticker}-${S.trades.filter(x => x.ticker === call.ticker && x.mode === mode()).length + 1}-${++t.attempts}`;
   const rec = {
     id, at: Date.now(), mode: mode(), ticker: call.ticker, closeTime: market.close_time, direction: call.direction, chancePct: call.chancePct,
-    costPer: cost, count, cost: cents(count * cost), fee: feeFor(count, cost), status: "unconfirmed"
+    costPer: cost, count, cost: cents(count * cost), fee: feeFor(count, cost), status: "unconfirmed", seen: look(Date.now())
   };
   S.trades.push(rec);
   if (S.trades.length > 1000) S.trades.splice(0, S.trades.length - 1000);
@@ -318,6 +348,7 @@ async function tick() {
     if (missing().length) return;
     await watch();
     await settle();
+    await review();
     if (!S.enabled) return;
     const list = await kalshi("GET", `/markets?series_ticker=${SERIES}&status=open&limit=5`);
     const m = (list.markets || []).sort((a, b) => a.close_time.localeCompare(b.close_time))[0];
@@ -466,6 +497,7 @@ const dollars = v => { const n = Number(v); return Number.isFinite(n) && n >= 1 
 
 function register(app, opts) {
   makeCall = opts.makeCall;
+  look = opts.look || look;
   const ready = async res => {
     if (!loaded) try { await load(); } catch (_) {}
     if (!loaded) res.status(503).json({ error: "Saved auto-trade record is not readable yet. Try again." });
