@@ -316,6 +316,9 @@ function priceWait(t, direction, m) {
   const elapsed = ROUND_MS - (Date.parse(m.close_time) - Date.now());
   const at = `${direction} is at ${pctNow.toFixed(1)}%`;
   t.high = t.high || {};
+  // A "too high" price that comes from a momentary empty order book (see MAX_GAP) is not real: look again in a few
+  // seconds instead of treating the whole round as overpriced.
+  if (pctNow >= near && !realOffer(direction, m)) return `${at} only because Kalshi's offers dropped away for a moment. Checking again.`;
   if (pctNow >= near) { t.high[direction] = true; t.waited = true; }
   if (elapsed < FIRST_MS) {
     if (atBuyIn(pctNow)) return null;
