@@ -146,9 +146,14 @@ function finish(t, payout, result) {
   t.status = "settled";
   t.closedAt = Date.now();
   const T = S.totals[t.mode];
-  T.tested++; t.won ? T.right++ : T.wrong++;
-  if (t.exit === "high") T.cashedHigh = (T.cashedHigh || 0) + 1;
-  if (t.exit === "low") T.cashedLow = (T.cashedLow || 0) + 1;
+  // A trade you bought by hand is scored on its own line, so the bot's right / wrong stays the bot's. Its money still
+  // counts in the account's profit or loss.
+  if (t.manual) { S.hand = S.hand || {}; const H = S.hand[t.mode] = S.hand[t.mode] || { tested: 0, right: 0, wrong: 0 }; H.tested++; t.won ? H.right++ : H.wrong++; }
+  else {
+    T.tested++; t.won ? T.right++ : T.wrong++;
+    if (t.exit === "high") T.cashedHigh = (T.cashedHigh || 0) + 1;
+    if (t.exit === "low") T.cashedLow = (T.cashedLow || 0) + 1;
+  }
   T.staked = cents(T.staked + t.cost); T.fees = cents(T.fees + t.fee + (t.sellFee || 0)); T.pnl = cents(T.pnl + t.pnl);
   save();
 }
@@ -247,6 +252,7 @@ async function watch() {
   }
   for (const t of S.trades.filter(x => x.status === "open" && creds(x.mode).id && Date.parse(x.closeTime) > Date.now())) {
     try {
+      await checkAdd(t);
       // A sell that Kalshi never confirmed: see what is really still held before doing anything else.
       if (t.selling) {
         const left = Math.abs(await positionOf(t.ticker, t.mode));
@@ -322,6 +328,14 @@ async function settle() {
       const j = await kalshi("GET", `/markets/${t.ticker}`, null, t.mode);
       const res = j.market && j.market.result;
       if (res !== "yes" && res !== "no") continue;
+      if (t.adding) {                                        // the round ended before an add was confirmed
+        const r = await kalshi("GET", `/portfolio/settlements?ticker=${t.ticker}&limit=100`, null, t.mode);
+        const x = (r.settlements || []).find(v => v.ticker === t.ticker);
+        const c = x ? Number((t.direction === "UP" ? x.yes_count_fp ?? x.yes_count : x.no_count_fp ?? x.no_count) ?? 0) : 0;
+        if (c > t.count) bookAdd(t, Math.min(Math.round(c - t.count), t.adding.count), t.adding.price);
+        else if (Date.now() - Date.parse(t.closeTime) < UNLISTED_MS) continue;
+        delete t.adding;
+      }
       const result = res === "yes" ? "UP" : "DOWN";
       finish(t, result === t.direction ? held(t) : 0, result);
     } catch (_) {}
@@ -497,6 +511,105 @@ async function place(call, market) {
   save();
 }
 
+// ---------- buying by hand ----------
+// Money added to a trade you are already in. Written down before the order goes out, like every order.
+function bookAdd(t, n, per) {
+  const spent = t.count * t.costPer + n * per;
+  t.count += n; t.costPer = +(spent / t.count).toFixed(4);
+  t.cost = cents(spent); t.fee = cents(t.fee + feeFor(n, per));
+  t.added = (t.added || 0) + n;
+}
+// An add Kalshi never confirmed: ask what is really held.
+async function checkAdd(t) {
+  if (!t.adding) return;
+  const extra = Math.min(Math.round(Math.abs(await positionOf(t.ticker, t.mode)) - held(t)), t.adding.count);
+  if (extra > 0) { bookAdd(t, extra, t.adding.price); S.note = `Kalshi shows your add went through: ${extra} more ${t.direction}.`; }
+  else if (Date.now() - t.adding.at < 30e3) return;       // it can take a moment to show up
+  delete t.adding; delete good[t.mode]; delete seen[t.mode]; save();
+}
+// What one buy by hand would be, at this moment. Throws the reason when it can't be done.
+async function handQuote({ ticker, direction, amount, mode: asked, dailyLimit }) {
+  if (direction !== "UP" && direction !== "DOWN") throw new Error("Pick UP or DOWN.");
+  const money = dollars(amount);
+  if (money == null) throw new Error("The amount must be $1 to $100.");
+  if (asked !== mode()) throw new Error("The account changed. Tap your account choice again.");
+  const need = missing();
+  if (need.length) throw new Error("Missing on Render: " + need.join(", "));
+  const m = (await kalshi("GET", `/markets/${encodeURIComponent(ticker || "")}`)).market;
+  const left = m ? Date.parse(m.close_time) - Date.now() : 0;
+  if (!m || m.ticker !== ticker || !(left > 5e3) || left > ROUND_MS + 5000) throw new Error("That round is over or not open yet. Wait for the new round, then tap again.");
+  const mine = S.trades.filter(x => x.mode === mode() && x.ticker === ticker && (x.status === "open" || x.status === "unconfirmed"));
+  const t = mine[0] || null;
+  if (t) {
+    if (t.status === "unconfirmed" && !(await confirmOrder(t))) throw new Error("Kalshi has not confirmed your last order yet. Try again in a few seconds.");
+    await checkAdd(t);
+    if (t.adding || t.selling) throw new Error("Your last order is still being checked. Try again in a few seconds.");
+    if (t.direction !== direction) throw new Error(`You already hold ${t.direction} this round. Cash it out first before buying ${direction}.`);
+  }
+  const cost = buyCost(direction, m);
+  if (cost == null) throw new Error(`Nobody is selling ${direction} on Kalshi right now.`);
+  // It may pay up to 2 points over this if the price moves while the order is on its way, never more than your amount.
+  const limit = Math.min(0.99, +(cost + 0.02).toFixed(4));
+  const count = sizeFor(money, limit);
+  if (count < 1) throw new Error(`$${money} is not enough for one ${direction} contract at ${(cost * 100).toFixed(1)}¢.`);
+  const sell = sellPrice(direction, m);
+  if (sell != null && realOffer(direction, m) && (sell * 100 >= S.exitHigh - 1e-9 || sell * 100 <= S.exitLow + 1e-9))
+    throw new Error(`${direction} sells for ${(sell * 100).toFixed(1)}% right now, past your cash-out numbers (${S.exitHigh}% / ${S.exitLow}%), so it would be sold at once. Change your cash-out numbers first.`);
+  const total = cents(count * cost + feeFor(count, cost));
+  const limitDay = dailyLimit === null ? null : dollars(dailyLimit) ?? S.dailyLimit, d = today();
+  // A buy by hand is your call: going past the daily number is said in the question, never blocked.
+  const over = limitDay != null && d.lost + d.open + total > limitDay + 1e-9
+    ? `This goes past your $${limitDay} "Most to lose per day" (lost $${d.lost} today, $${d.open} in open trades).` : null;
+  return { t, m, direction, cost, limit, count, total, adding: !!t, over };
+}
+async function handBuy(q) {
+  const { m, direction, cost, limit, count } = q, up = direction === "UP";
+  const id = `bb-h-${m.ticker}-${Date.now()}`;
+  let t = q.t;
+  if (t) {
+    t.adding = { count, price: cost, at: Date.now() };
+    if (!(await save())) { delete t.adding; throw new Error("Could not save to Upstash, so no order was sent."); }
+  } else {
+    t = { id, at: Date.now(), mode: mode(), ticker: m.ticker, closeTime: m.close_time, direction, chancePct: null, manual: true,
+      costPer: cost, count, cost: cents(count * cost), fee: feeFor(count, cost), status: "unconfirmed", seen: look(Date.now()) };
+    S.trades.push(t);
+    if (S.trades.length > 1000) S.trades.splice(0, S.trades.length - 1000);
+    if (!(await save())) { S.trades.pop(); throw new Error("Could not save to Upstash, so no order was sent."); }
+  }
+  let o;
+  try {
+    o = await kalshi("POST", "/portfolio/events/orders", {
+      ticker: m.ticker, client_order_id: id, side: up ? "bid" : "ask", count: String(count), price: (up ? limit : 1 - limit).toFixed(4),
+      time_in_force: "immediate_or_cancel", self_trade_prevention_type: "taker_at_cross"
+    });
+  } catch (e) {
+    if (e.status >= 400 && e.status < 500 && e.status !== 409 && e.status !== 408) {
+      if (q.adding) delete t.adding; else S.trades.splice(S.trades.indexOf(t), 1);
+      save(); throw new Error(`Nothing was bought. ${e.message}`);
+    }
+    save(); throw new Error("Kalshi did not confirm that order. It is being checked: look at Current trade before buying again.");
+  }
+  const filled = Number(o.fill_count), avg = Number(o.average_fill_price), per = avg > 0 ? +(up ? avg : 1 - avg).toFixed(4) : cost;
+  if (q.adding) delete t.adding;
+  if (!(filled > 0)) {
+    if (!q.adding) S.trades.splice(S.trades.indexOf(t), 1);
+    save(); throw new Error("Nothing was bought: the price moved. Tap again.");
+  }
+  const feeEach = Number(o.average_fee_paid), fee = o.average_fee_paid != null ? cents(feeEach * filled) : feeFor(filled, per);
+  if (q.adding) { const before = t.fee; bookAdd(t, filled, per); t.fee = cents(before + fee); }
+  else {
+    t.orderId = o.order_id; t.count = filled; t.costPer = per; t.cost = cents(filled * per); t.fee = fee; t.status = "open";
+    const b = await btcNow().catch(() => null);
+    if (b) t.btcIn = b.price;
+    const target = Number(m.floor_strike);
+    if (target > 0) t.targetIn = target;
+  }
+  delete good[t.mode]; delete seen[t.mode];
+  S.note = `You ${q.adding ? "added" : "bought"} ${direction}: ${filled} contract(s) for $${cents(filled * per)} + $${fee} fee.`;
+  save();
+  return { filled, of: count, spent: cents(filled * per + fee), pct: +(per * 100).toFixed(1), adding: q.adding, count: held(t) };
+}
+
 async function tick() {
   if (busy || !loaded) return;
   busy = true;
@@ -626,7 +739,7 @@ async function status() {
   const T = S.totals[mode()], mine = S.trades.filter(t => t.mode === mode());
   return {
     firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null,
-    accounts: money, mode: mode(), enabled: S.enabled, priceWait: S.priceWait !== false, buyInOn: S.buyInOn === true, buyInPct: S.buyInPct, minOn: S.minOn === true, minPct: S.minPct, checkOn: S.checkOn === true, startOn: S.startOn === true, startMin: S.startMin, lab: labNow(), scorecard: scorecard(mine), perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
+    accounts: money, hand: (S.hand || {})[mode()] || { tested: 0, right: 0, wrong: 0 }, mode: mode(), enabled: S.enabled, priceWait: S.priceWait !== false, buyInOn: S.buyInOn === true, buyInPct: S.buyInPct, minOn: S.minOn === true, minPct: S.minPct, checkOn: S.checkOn === true, startOn: S.startOn === true, startMin: S.startMin, lab: labNow(), scorecard: scorecard(mine), perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
     today: today(), record: { ...T, rightPct: T.tested ? +(100 * T.right / T.tested).toFixed(1) : null, wrongPct: T.tested ? +(100 * T.wrong / T.tested).toFixed(1) : null },
     waiting: mine.filter(t => t.status === "open" || t.status === "unconfirmed").length,
     recent: mine.slice(-10).reverse()
@@ -669,7 +782,7 @@ async function liveView() {
   const t = open.filter(x => x.mode === mode()).pop() || open.pop();
   if (!t) {
     const [round, btc] = await Promise.all([roundNow(), btcNow()]);
-    return { now: Date.now(), auto: autoState(), trade: null, round, btc: btc ? { price: btc.price, sources: btc.sources } : null };
+    return { now: Date.now(), auto: autoState(), hand: (S.hand || {})[mode()] || null, trade: null, round, btc: btc ? { price: btc.price, sources: btc.sources } : null };
   }
   const [real, demo, btc, round] = await Promise.all([publicMarket("live", t.ticker), t.mode === "demo" ? publicMarket("demo", t.ticker) : null, btcNow(), roundNow()]);
   const own = t.mode === "demo" ? demo : real, sell = own ? sellPrice(t.direction, own) : null;
@@ -683,6 +796,7 @@ async function liveView() {
   return {
     now: Date.now(),
     auto: autoState(),
+    hand: (S.hand || {})[mode()] || null,
     round,
     money: {
       paid, worth, pnlNow, pnlPct: pnlNow == null || !paid ? null : +(100 * pnlNow / paid).toFixed(1),
@@ -772,6 +886,7 @@ function register(app, opts) {
       if (!t) return res.status(400).json({ error: "There is no open trade to cash out." });
       if (t.status === "unconfirmed" && !(await confirmOrder(t))) return res.status(400).json({ error: "Kalshi does not show any contracts held for this order, so there is nothing to sell. Check your Kalshi app." });
       if (t.selling) return res.status(409).json({ error: "A sale is still being checked. Try again in a few seconds." });
+      await checkAdd(t);
       const m = (await kalshi("GET", `/markets/${t.ticker}`, null, t.mode)).market, price = m && sellPrice(t.direction, m);
       if (price == null) return res.status(400).json({ error: "Nobody is buying your side on Kalshi right now, so it could not sell." });
       if (!realOffer(t.direction, m)) return res.status(400).json({ error: `Kalshi's buyers dropped away for a moment (only ${(price * 100).toFixed(0)}% offered), so it did not sell that low. Tap Cash out again.` });
@@ -782,6 +897,25 @@ function register(app, opts) {
     finally { busy = false; watching = false; }
   });
   // New cash-out numbers at any time, also during a trade. Nothing is started, paused or skipped.
+  // Buy by hand, or add to the trade you are in. "quote" only says what it would be; "buy" sends the order.
+  const hand = send => async (req, res) => {
+    if (!pinOk(req, res) || !(await ready(res))) return;
+    for (let i = 0; (busy || watching) && i < 150; i++) await new Promise(r => setTimeout(r, 100));
+    if (busy || watching) return res.status(409).json({ error: "The bot is finishing a step. Tap again." });
+    busy = true; watching = true;
+    try {
+      const q = await handQuote(req.body);
+      const quote = { direction: q.direction, pct: +(q.cost * 100).toFixed(1), count: q.count, total: q.total, adding: q.adding, over: q.over };
+      if (!send) return res.json({ ...(await status()), quote });
+      const seenPct = Number(req.body.seenPct);
+      if (!(quote.pct <= seenPct + 3)) return res.status(409).json({ error: `The price moved to ${quote.pct}%, so nothing was bought. Tap again to see the new price.` });
+      const bought = await handBuy(q);
+      res.json({ ...(await status()), bought });
+    } catch (e) { res.status(400).json({ error: e.message || "Buy failed." }); }
+    finally { busy = false; watching = false; }
+  };
+  app.post("/api/autotrade/quote", hand(false));
+  app.post("/api/autotrade/buy", hand(true));
   app.post("/api/autotrade/exits", async (req, res) => {
     if (!pinOk(req, res) || !(await ready(res))) return;
     const high = Number(req.body.exitHigh), low = Number(req.body.exitLow);

@@ -58,6 +58,14 @@
       <strong>📚 Studying the market<span class="atDots"><i></i><i></i><i></i></span></strong>
       <p style="margin:2px 0 0"><small id="atStudyNote"></small></p>
     </div>
+    <div id="atHandBox" class="result">
+      <strong>Buy by hand</strong>
+      <label for="atHand">Amount: <b id="atHandV">$5</b></label>
+      <input id="atHand" type="range" min="1" max="100" step="1" style="width:100%">
+      <button id="atBuyUp" class="primary">Buy UP</button>
+      <button id="atBuyDown" class="primary">Buy DOWN</button>
+      <p style="margin:4px 0 0"><small id="atHandNote"></small></p>
+    </div>
     <div id="atTimer" class="result" style="display:none"></div>
     <div id="atNow" class="result"><strong>Current trade</strong><p>Loading…</p></div>
     <button id="atCash" class="primary">Cash out now</button>
@@ -373,6 +381,7 @@
     if (now.auto) { drawWait(now.auto.priceWait, now.auto.exitHigh); drawExits(now.auto.exitHigh, now.auto.exitLow); drawBuy(now.auto.buyInOn, now.auto.buyInPct); drawSkip(now.auto); }
     drawTimer();
     cashButton();
+    drawHand();
     const t = now.trade;
     if (Date.now() - got > 10e3) { $("atNow").innerHTML = "<strong>Current trade</strong><p>Lost the live connection. Trying again…</p>"; return; }
     if (!t) { $("atNow").innerHTML = "<strong>Current trade</strong><p>Not in a trade right now.</p>"; return; }
@@ -401,6 +410,44 @@
       ${t.mode === "demo" && now.demoTarget != null && target != null && Number(now.demoTarget) !== target ? `<p>Demo market target (your demo trade uses this): <b>${e(usd(now.demoTarget))}</b></p>` : ""}
       <p><small>Bitcoin is the average of exchange prices, so it can differ a little from Kalshi's own price.${t.mode === "demo" ? " Demo cash-outs use the demo market's sell price." : ""}</small></p>`;
   }
+  // ---------- buying by hand, and adding to the trade you are in ----------
+  $("atHand").value = get("atHand") || 5;
+  const holding = () => (now && now.trade && (now.trade.status === "open" || now.trade.status === "unconfirmed") ? now.trade : null);
+  function drawHand() {
+    const amt = +$("atHand").value, t = holding();
+    $("atHandV").textContent = "$" + amt;
+    $("atBuyUp").textContent = t ? `Add $${amt} to your UP trade` : `Buy UP $${amt}`;
+    $("atBuyDown").textContent = t ? `Add $${amt} to your DOWN trade` : `Buy DOWN $${amt}`;
+    if ($("atBuyUp").style) { $("atBuyUp").style.display = t && t.direction !== "UP" ? "none" : ""; $("atBuyDown").style.display = t && t.direction !== "DOWN" ? "none" : ""; }
+    const a = now && now.auto, h = now && now.hand;
+    $("atHandNote").textContent = `${a && a.mode === "live" ? "REAL MONEY. " : "Demo (pretend money). "}It asks you to confirm first. Works any time a round is open. Your cash-out numbers count for these too.${t ? ` To buy the other side, cash out first.` : ""}${h && h.tested ? ` Your own buys: ${h.right} right, ${h.wrong} wrong.` : ""}`;
+  }
+  $("atHand").addEventListener("input", () => { put("atHand", $("atHand").value); drawHand(); });
+  let buying = false;
+  async function buyByHand(direction) {
+    if (buying || noPin()) return;
+    buying = true;
+    try {
+      await pullNow();
+      const r = now && now.round, a = now && now.auto;
+      if (!r || !a) return tell("The Kalshi round has not loaded yet. Wait a few seconds and tap again.");
+      const order = { ticker: r.ticker, mode: a.mode, direction, amount: +$("atHand").value, dailyLimit: $("atNoLim").checked ? null : +$("atLim").value };
+      const q = await call("quote", order);
+      if (!q) return alert("NOT bought. " + $("atMsg").textContent);
+      const k = q.quote;
+      if (!confirm(`${a.mode === "live" ? "REAL MONEY" : "Demo"}: ${k.adding ? "ADD to your" : "buy"} ${direction}${k.adding ? " trade" : ""} at about ${k.pct}%?\n${k.count} contract(s), about ${usd(k.total)} with the fee.${k.over ? "\n" + k.over : ""}`)) return;
+      say("Buying…");
+      const data = await call("buy", { ...order, seenPct: k.pct });
+      if (!data) return alert("NOT bought. " + $("atMsg").textContent);
+      const b = data.bought;
+      const text = `${b.adding ? "ADDED" : "BOUGHT"} ${direction}: ${b.filled} contract(s) at ${b.pct}%, ${usd(b.spent)} with the fee.${b.filled < b.of ? ` Only ${b.filled} of ${b.of} were for sale.` : ""}${b.adding ? ` You now hold ${b.count}.` : ""}`;
+      say("✅ " + text);
+      alert("✅ " + text);
+      pullNow();
+    } finally { buying = false; }
+  }
+  $("atBuyUp").addEventListener("click", () => buyByHand("UP"));
+  $("atBuyDown").addEventListener("click", () => buyByHand("DOWN"));
   $("atCash").addEventListener("click", async () => {
     if (noPin()) return;
     const live = () => now && now.trade && (now.trade.status === "open" || now.trade.status === "unconfirmed");
