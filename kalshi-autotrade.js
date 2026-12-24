@@ -29,7 +29,7 @@ const FILE = path.join(__dirname, "kalshi-autotrade.json");
 
 const envMode = () => (String(process.env.KALSHI_TRADE_MODE || "").trim().toLowerCase() === "live" ? "live" : "demo");
 const blankTotals = () => ({ tested: 0, right: 0, wrong: 0, staked: 0, fees: 0, pnl: 0, cashedHigh: 0, cashedLow: 0 });
-let S = { enabled: false, mode: envMode(), chosen: null, envSeen: null, perTrade: 1, dailyLimit: 1, exitHigh: 100, exitLow: 1, priceWait: true, buyInOn: false, minOn: false, minPct: 70, checkOn: false, buyInPct: 45, note: "Not started.", trades: [], totals: { demo: blankTotals(), live: blankTotals() } };
+let S = { enabled: false, mode: envMode(), chosen: null, envSeen: null, perTrade: 1, dailyLimit: 1, exitHigh: 100, exitLow: 1, priceWait: true, buyInOn: false, minOn: false, minPct: 70, checkOn: false, startOn: false, startMin: 5, buyInPct: 45, note: "Not started.", trades: [], totals: { demo: blankTotals(), live: blankTotals() } };
 let loaded = false, busy = false, makeCall = null, look = () => null;
 // The account the bot trades: the one picked in the app, otherwise the Render variable.
 const mode = () => S.chosen || envMode();
@@ -334,6 +334,8 @@ function priceWait(t, direction, m) {
   // seconds instead of treating the whole round as overpriced.
   if (pctNow >= near && !realOffer(direction, m)) return `${at} only because Kalshi's offers dropped away for a moment. Checking again.`;
   if (pctNow >= near) { t.high[direction] = true; t.waited = true; }
+  // Your earliest buy time (off by default) comes before everything else, the early buy-in price included.
+  if (S.startOn === true && elapsed < S.startMin * 60e3) return `Waiting until minute ${S.startMin} to buy (your earliest buy time). Still studying. ${at}.`;
   if (elapsed < FIRST_MS) {
     if (atBuyIn(pctNow)) return null;
     return S.buyInOn ? `First 2 minutes: studying. It buys early only if ${direction} gets to ${S.buyInPct}% or lower. ${at}.`
@@ -553,12 +555,20 @@ async function accounts() {
   await Promise.all(["live", "demo"].map(async a => { out[a] = { ...(await balanceOf(a)), total: S.totals[a].pnl, week: lastDays(a, 7), record: recordOf(a) }; }));
   return out;
 }
+const labNow = () => { try { return require("./kalshi-learn").labReport(); } catch (_) { return null; } };
+// For the paper test lab: the running round at REAL Kalshi prices (public, no key), and your cash-out numbers.
+const liveRound = () => shared("lab-round", async () => {
+  const r = await fetch(`${HOSTS.live}${API}/markets?series_ticker=${SERIES}&status=open&limit=5`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(5000) });
+  if (!r.ok) return null;
+  return ((await r.json()).markets || []).filter(x => Date.parse(x.close_time) > Date.now()).sort((a, b) => Date.parse(a.close_time) - Date.parse(b.close_time))[0] || null;
+}, 4000);
+const exits = () => (loaded ? { exitHigh: S.exitHigh, exitLow: S.exitLow } : null);
 async function status() {
   const money = await accounts();
   const T = S.totals[mode()], mine = S.trades.filter(t => t.mode === mode());
   return {
     firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null,
-    accounts: money, mode: mode(), enabled: S.enabled, priceWait: S.priceWait !== false, buyInOn: S.buyInOn === true, buyInPct: S.buyInPct, minOn: S.minOn === true, minPct: S.minPct, checkOn: S.checkOn === true, scorecard: scorecard(mine), perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
+    accounts: money, mode: mode(), enabled: S.enabled, priceWait: S.priceWait !== false, buyInOn: S.buyInOn === true, buyInPct: S.buyInPct, minOn: S.minOn === true, minPct: S.minPct, checkOn: S.checkOn === true, startOn: S.startOn === true, startMin: S.startMin, lab: labNow(), scorecard: scorecard(mine), perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
     today: today(), record: { ...T, rightPct: T.tested ? +(100 * T.right / T.tested).toFixed(1) : null, wrongPct: T.tested ? +(100 * T.wrong / T.tested).toFixed(1) : null },
     waiting: mine.filter(t => t.status === "open" || t.status === "unconfirmed").length,
     recent: mine.slice(-10).reverse()
@@ -583,7 +593,7 @@ const publicMarket = (acct, ticker) => shared(`${acct}:${ticker}`, async () => {
 const btcNow = () => shared("btc", () => require("./crypto-feeds").getCompositePrice({ symbol: "BTC/USD" }), 1900);
 const asPct = v => (Number(v) > 0 && Number(v) < 1 ? +(100 * Number(v)).toFixed(1) : null);
 let studied = () => null;
-const autoState = () => ({ study: studied(), buyInOn: S.buyInOn === true, buyInPct: S.buyInPct, minOn: S.minOn === true, minPct: S.minPct, checkOn: S.checkOn === true, priceWait: S.priceWait !== false, exitHigh: S.exitHigh, exitLow: S.exitLow, on: S.enabled, mode: mode(), firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null });
+const autoState = () => ({ study: studied(), buyInOn: S.buyInOn === true, buyInPct: S.buyInPct, minOn: S.minOn === true, minPct: S.minPct, checkOn: S.checkOn === true, startOn: S.startOn === true, startMin: S.startMin, priceWait: S.priceWait !== false, exitHigh: S.exitHigh, exitLow: S.exitLow, on: S.enabled, mode: mode(), firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null });
 async function liveView() {
   const open = S.trades.filter(t => (t.status === "open" || t.status === "unconfirmed") && Date.parse(t.closeTime) > Date.now());
   const t = open.filter(x => x.mode === mode()).pop() || open.pop();
@@ -722,9 +732,12 @@ function register(app, opts) {
   });
   app.post("/api/autotrade/filters", async (req, res) => {
     if (!pinOk(req, res) || !(await ready(res))) return;
-    const { minOn, minPct, checkOn } = req.body;
-    if ([minOn, checkOn].some(v => v !== undefined && typeof v !== "boolean")) return res.status(400).json({ error: "That switch must be on or off." });
+    const { minOn, minPct, checkOn, startOn, startMin } = req.body;
+    if ([minOn, checkOn, startOn].some(v => v !== undefined && typeof v !== "boolean")) return res.status(400).json({ error: "That switch must be on or off." });
     if (minPct !== undefined && !(Number(minPct) >= 50 && Number(minPct) <= 99)) return res.status(400).json({ error: "The minimum sure level must be 50% to 99%." });
+    if (startMin !== undefined && !(Number.isInteger(Number(startMin)) && Number(startMin) >= 3 && Number(startMin) <= 12)) return res.status(400).json({ error: "The earliest buy time must be minute 3 to 12." });
+    if (startOn !== undefined) S.startOn = startOn;
+    if (startMin !== undefined) S.startMin = Number(startMin);
     if (minOn !== undefined) S.minOn = minOn;
     if (minPct !== undefined) S.minPct = Number(minPct);
     if (checkOn !== undefined) S.checkOn = checkOn;
@@ -742,4 +755,4 @@ function register(app, opts) {
   if (exits.unref) exits.unref();
 }
 
-module.exports = { register, _test: { tick, sizeFor, feeFor, load, state: () => S, tried } };
+module.exports = { liveRound, exits, register, _test: { tick, sizeFor, feeFor, load, state: () => S, tried } };

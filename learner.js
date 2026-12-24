@@ -908,7 +908,7 @@ async function analyzerReadings(deps, symbol) {
   return Promise.race([all, new Promise(res => setTimeout(() => res(null), 5000))]);
 }
 
-async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol, auto, trader) {
+async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol, auto, trader, lab) {
   const fallback = { direction, confidencePct: +(r.confidence * 100).toFixed(1), decidedBy: "model" };
   if (!kalshi || !kalshi.live) return fallback;
   kalshi.mainInput = r.kalshiInput || null;
@@ -937,7 +937,7 @@ async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol,
     const d = kl.decide({ r, interval, direction, now, kalshi, tc, brain });
     kalshi.call = d.kalshiCall || null;
     kalshi.allIn = d.allIn || null;   // all-in verdict vs Kalshi's target (see kalshi-learn.js); changes no other call
-    const rec = kl.record({ r, interval, direction, now, kalshi, finalDirection: d.direction, decidedBy: d.decidedBy, tc, kalshiCall: d.kalshiCall, allIn: d.allIn, allInLayers: d.allInLayers, auto, trader });
+    const rec = kl.record({ r, interval, direction, now, kalshi, finalDirection: d.direction, decidedBy: d.decidedBy, tc, kalshiCall: d.kalshiCall, allIn: d.allIn, allInLayers: d.allInLayers, auto, trader, lab });
     kalshi.learning = await Promise.race([kl.forPrediction(rec, d), new Promise(res => setTimeout(() => res(undefined), 4000))]);
     return d;
   } catch (_) { return fallback; }
@@ -1059,6 +1059,19 @@ function registerLearner(app, deps) {
     const c = kalshi && kalshi.call;
     return c && kalshi.live ? { ticker: kalshi.live.ticker, direction: c.direction, chancePct: c.chancePct } : null;
   } });
+  // Paper test lab (in kalshi-learn.js): pretend bets at real Kalshi prices, with auto trading on or off.
+  require("./kalshi-learn").labStart({
+    market: require("./kalshi-autotrade").liveRound,
+    exits: require("./kalshi-autotrade").exits,
+    call: async () => {
+      const r = await predictLive(deps, "BTC/USD", "15min", { auto: true });
+      if (r.stale) return null;
+      const kalshi = await kalshiFor("BTC/USD");
+      await kalshiLearnFor(kalshi, r, "15min", r.up ? "UP" : "DOWN", Date.now(), deps, "BTC/USD", true, false, true);   // saved and graded as a test lab pick
+      const c = kalshi && kalshi.call;
+      return c && kalshi.live ? { ticker: kalshi.live.ticker, direction: c.direction, chancePct: c.chancePct } : null;
+    }
+  });
   // Grades and learns from finished predictions every minute by itself, with the app closed and auto trading off.
   const grader = setInterval(() => { if (deps.apiKey) resolveDue(deps).catch(() => {}); }, 60e3);
   if (grader.unref) grader.unref();

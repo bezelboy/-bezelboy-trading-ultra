@@ -114,7 +114,7 @@ async function init() {
       const all = records.concat(added);
       // A restarted server starts empty (no updatedAt), so the saved copy always wins then.
       S = !S.updatedAt || String(meta.updatedAt) >= String(S.updatedAt)
-        ? Object.assign(fresh(), meta, { records: all }) : Object.assign(S, { records: all });
+        ? Object.assign(fresh(), meta, { records: all }) : Object.assign(S, { records: all, lab: S.lab || meta.lab });
       added.forEach((_, i) => dirtyChunks.add(Math.floor((records.length + i) / CHUNK)));
       try { fs.writeFileSync(FILE, JSON.stringify(S)); } catch (_) {}
     }
@@ -178,6 +178,9 @@ async function measureGaps(now = Date.now()) {
   }
 }
 
+// The test lab's picks are learned from, but have their own score: every other score and every proof skips them.
+const scored = () => S.records.filter(x => !x.lab);
+
 // ---------- money and strong calls (scoring only, never an input) ----------
 const CALLS = {
   allIn: x => ({ dir: x.allInDirection, chance: x.allInUpPct == null ? null : Math.max(x.allInUpPct, 100 - x.allInUpPct), o: x.allInOutcome }),
@@ -186,7 +189,7 @@ const CALLS = {
 // One contract per automatic call, bought at Kalshi's price when the call was made, fee rounded up to the next cent.
 function moneyRecord(kind) {
   let calls = 0, wins = 0, cents = 0, paid = 0;
-  for (const x of S.records) {
+  for (const x of scored()) {
     const v = CALLS[kind](x), cost = v.dir === "UP" ? x.upPct : x.downPct;
     if (!x.auto || !v.o || !(cost > 0 && cost < 100)) continue;
     const fee = Math.ceil(7 * (cost / 100) * (1 - cost / 100) - 1e-9);
@@ -198,7 +201,7 @@ function moneyRecord(kind) {
 }
 const STRONG_PCT = 70;
 function strongRecord(kind, auto) {
-  const d = S.records.map(x => ({ ...CALLS[kind](x), auto: !!x.auto })).filter(v => v.auto === auto && v.o && v.chance >= STRONG_PCT);
+  const d = scored().map(x => ({ ...CALLS[kind](x), auto: !!x.auto })).filter(v => v.auto === auto && v.o && v.chance >= STRONG_PCT);
   const wins = d.filter(v => v.o === "WIN").length;
   return { graded: d.length, wins, losses: d.length - wins, winRatePct: d.length ? r1((wins / d.length) * 100) : null };
 }
@@ -390,7 +393,7 @@ function allInAnchor(rec) {
 const allInOffset = rec => logit(allInAnchor(rec).p) + (Number.isFinite(rec.histZ) ? rec.histZ : 0) + (Number.isFinite(rec.modelPriorZ) ? rec.modelPriorZ : 0);
 // How often the all-in verdict was really right at each confidence level ("its 70-80% calls were right X%").
 function allInCalibration() {
-  const done = S.records.filter(x => x.allInOutcome && x.allInUpPct != null);
+  const done = scored().filter(x => x.allInOutcome && x.allInUpPct != null);
   const bands = [[50, 60], [60, 70], [70, 80], [80, 90], [90, 101]];
   return bands.map(([lo, hi]) => {
     const inB = done.filter(x => { const c = Math.max(x.allInUpPct, 100 - x.allInUpPct); return c >= lo && c < hi; });
@@ -403,7 +406,7 @@ function allInCalibration() {
 // at least 2 standard errors. Until then, and whenever that stops being true, it keeps learning in the background only.
 function liveLearningProof() {
   const byRound = new Map();
-  for (const x of S.records) {
+  for (const x of scored()) {
     if (!x.winner || !Number.isFinite(x.allInBaseUpPct) || !Number.isFinite(x.allInShadowUpPct)) continue;
     const y = x.winner === "UP" ? 1 : 0;
     const loss = pct => -Math.log(clamp(y ? pct / 100 : 1 - pct / 100, 0.001, 1));
@@ -476,7 +479,7 @@ function tallyOf(list, key) {
   return { graded: d.length, wins: right, losses: d.length - right, winRatePct: d.length ? r1((right / d.length) * 100) : null };
 }
 function allInRecord(auto) {
-  const d = S.records.filter(x => x.allInOutcome && !!x.auto === !!auto);
+  const d = scored().filter(x => x.allInOutcome && !!x.auto === !!auto);
   const right = d.filter(x => x.allInOutcome === "WIN").length;
   const last = d.slice(-100), lr = last.filter(x => x.allInOutcome === "WIN").length;
   return { graded: d.length, right, wrong: d.length - right, rightPct: d.length ? r1((right / d.length) * 100) : null,
@@ -485,14 +488,14 @@ function allInRecord(auto) {
 
 // ---------- recording ----------
 // Called right after a BTC/USD prediction. Never throws into the prediction.
-function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy, tc, kalshiCall, allIn, allInLayers, auto, trader }) {
+function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy, tc, kalshiCall, allIn, allInLayers, auto, trader, lab }) {
   try {
     const L = kalshi && kalshi.live;
     if (!L || !L.ticker) return null;
     // The auto trader re-checks its pick many times a round: that is ONE record per round, holding its latest pick,
     // so a round is never learned from over and over.
     const old = trader ? S.records.findIndex(x => x.trader && x.ticker === L.ticker && !x.winner) : -1;
-    const dup = trader ? null : S.records.find(x => !x.trader && x.ticker === L.ticker && x.interval === interval && !!x.auto === !!auto && now - x.askedAt < 60e3);
+    const dup = lab ? S.records.find(x => x.lab && x.ticker === L.ticker) : trader ? null : S.records.find(x => !x.lab && !x.trader && x.ticker === L.ticker && x.interval === interval && !!x.auto === !!auto && now - x.askedAt < 60e3);
     // In the last 2 minutes the answer is nearly decided, so a late re-check is not saved: it would make the record and
     // the learning look better than they are. The round keeps its last pick from before that.
     if (trader && Date.parse(L.closeTime) - now < 120e3) return old >= 0 ? S.records[old] : null;
@@ -523,6 +526,7 @@ function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy
       rec.learnedLeanUpPct = r1(leanUp(features(rec)) * 100);   // histZ is already on rec (set below via allInLayers)
       rec.learnedFromAtTheTime = S.totals.resolved;
       if (trader) rec.trader = true;
+      if (lab) rec.lab = true;            // one per round: the test lab's first pick
       if (old >= 0) { S.records[old] = rec; save(old); }
       else { S.records.push(rec); save(S.records.length - 1); }
     }
@@ -540,7 +544,7 @@ function wilsonLow(k, n, z = 1.96) {
 // baseline "model": learned lean vs the model's own call. baseline "target": learned lean vs the Kalshi target call.
 function gate(baseline = "model") {
   const seen = new Set();                                   // several taps in one round count as one round
-  const judged = S.records.filter(x => x.winner && x.learnedLeanUpPct != null && x.learnedFromAtTheTime >= GATE_TRAINED_AFTER &&
+  const judged = scored().filter(x => x.winner && x.learnedLeanUpPct != null && x.learnedFromAtTheTime >= GATE_TRAINED_AFTER &&
     (baseline !== "target" || x.targetDirection) && !seen.has(x.ticker) && seen.add(x.ticker)).slice(-GATE_WINDOW);
   const n = judged.length;
   const leanRight = judged.filter(x => (x.learnedLeanUpPct >= 50) === (x.winner === "UP")).length;
@@ -572,7 +576,7 @@ const minutesOf = x => x.minutesLeftExact ?? x.minutesLeft;
 function bestTime() {
   return TIMES.map(([label]) => {
     const seen = new Set();
-    const done = S.records.filter(x => x.allInOutcome && Number.isFinite(minutesOf(x)) && timeGroup(minutesOf(x))[0] === label && !seen.has(x.ticker) && seen.add(x.ticker));
+    const done = scored().filter(x => x.allInOutcome && Number.isFinite(minutesOf(x)) && timeGroup(minutesOf(x))[0] === label && !seen.has(x.ticker) && seen.add(x.ticker));
     const right = done.filter(x => x.allInOutcome === "WIN").length;
     return { label, rounds: done.length, rightPct: done.length ? r1((right / done.length) * 100) : null };
   });
@@ -583,7 +587,7 @@ function proofFor(kind, chancePct, minutesLeft) {
     ? x => ({ c: x.allInUpPct == null ? null : Math.max(x.allInUpPct, 100 - x.allInUpPct), o: x.allInOutcome })
     : x => ({ c: x.kalshiCallChancePct, o: x.kalshiCallOutcome });
   const seen = new Set(), done = [];
-  for (const x of S.records) {
+  for (const x of scored()) {
     const v = get(x);
     if (!v.o || !Number.isFinite(v.c) || seen.has(x.ticker) || timeGroup(minutesOf(x))[0] !== group) continue;
     seen.add(x.ticker); done.push(v);
@@ -656,7 +660,7 @@ function kalshiCallFrom(lean, tc) {
 
 // How often the target call really won at each chance level (is "70%" really 70%?).
 function targetCalibration() {
-  const done = S.records.filter(x => x.winner && x.targetDirection && x.targetUpPct != null);
+  const done = scored().filter(x => x.winner && x.targetDirection && x.targetUpPct != null);
   const bands = [[50, 60], [60, 70], [70, 80], [80, 90], [90, 101]];
   return bands.map(([lo, hi]) => {
     const inB = done.filter(x => { const c = Math.max(x.targetUpPct, 100 - x.targetUpPct); return c >= lo && c < hi; });
@@ -725,8 +729,8 @@ function learnOne(rec) {
   }
   const t = S.totals;
   t.resolved++;
-  if (rec.outcome === "WIN") t.wins++; else if (rec.outcome === "LOSS") t.losses++;
-  if (rec.learnedFromAtTheTime > 0 && rec.learnedLeanUpPct != null) {
+  if (!rec.lab) { if (rec.outcome === "WIN") t.wins++; else if (rec.outcome === "LOSS") t.losses++; }
+  if (!rec.lab && rec.learnedFromAtTheTime > 0 && rec.learnedLeanUpPct != null) {
     t.learnerJudged++;
     if ((rec.learnedLeanUpPct >= 50) === (rec.winner === "UP")) t.learnerRight++;
   }
@@ -771,6 +775,132 @@ async function resolveDue() {
   return resolving;
 }
 
+// ---------- paper test lab ----------
+// Every round it tries several ways of buying with pretend $5 bets at REAL Kalshi prices, whether auto trading is on or
+// off, and keeps the results here in the learner's saved memory forever. It places no orders and uses no keys. Its first pick each
+// round is also saved and graded so the learner has one more example to learn from; a learned call still replaces the
+// target call only after the same proof as before. It shows which way of buying has really made the most.
+const LAB_SETUPS = [
+  { id: "min3", name: "Buy from minute 3, hold to end", minute: 3 },
+  { id: "min5", name: "Buy from minute 5, hold to end", minute: 5 },
+  { id: "min7", name: "Buy from minute 7, hold to end", minute: 7 },
+  { id: "sure70", name: "Only 70%+ sure, hold to end", minute: 3, sure: 70 },
+  { id: "sure80", name: "Only 80%+ sure, hold to end", minute: 3, sure: 80 },
+  { id: "cash", name: "Buy from minute 3, your cash-outs", minute: 3, cashOut: true }
+];
+const LAB_STAKE = 5, LAB_GAP = 0.15, LAB_CALL_MS = 30e3, LAB_PROOF = 100;
+const labFee = (n, p) => Math.ceil(0.07 * n * p * (1 - p) * 100 - 1e-9) / 100;
+const money2 = v => Math.round(v * 100) / 100;
+const lab = () => S.lab || (S.lab = { since: new Date().toISOString(), rounds: 0, totals: {}, open: [] });
+// Price to buy / sell one side, from a Kalshi market. null if there is none.
+function labPrices(dir, m) {
+  const ask = Number(m.yes_ask_dollars), bid = Number(m.yes_bid_dollars);
+  const buy = dir === "UP" ? ask : 1 - bid, sell = dir === "UP" ? bid : 1 - ask;
+  const ok = v => v > 0 && v < 1;
+  return { buy: ok(buy) ? +buy.toFixed(4) : null, sell: ok(sell) ? +sell.toFixed(4) : null };
+}
+function labClose(round, id, pnl) {
+  const b = round.bets[id], T = lab().totals[id] || (lab().totals[id] = { bets: 0, wins: 0, profit: 0, spent: 0, squares: 0 });
+  b.pnl = money2(pnl);
+  T.bets++; if (b.pnl > 0) T.wins++;
+  T.profit = money2(T.profit + b.pnl); T.spent = money2(T.spent + b.cost + b.fee); T.squares = money2(T.squares + b.pnl * b.pnl);
+}
+// One look at the running round. deps.market() -> Kalshi market, deps.call() -> the bot's pick, deps.exits() -> your cash-outs.
+let labCall = null, labBusy = false;
+async function labStep(deps, now = Date.now()) {
+  if (labBusy || !remoteLoaded) return;
+  labBusy = true;
+  try {
+    await labSettle(now);
+    const m = await deps.market();
+    if (!m || !(Date.parse(m.close_time) > now)) return;
+    const L = lab(), elapsed = 15 * 60e3 - (Date.parse(m.close_time) - now), left = Date.parse(m.close_time) - now;
+    if (elapsed < 0) return;
+    let round = L.open.find(r => r.ticker === m.ticker);
+    if (!round) { round = { ticker: m.ticker, closeTime: m.close_time, firstSeen: elapsed, bets: {} }; L.open.push(round); }
+    const exits = deps.exits();
+    if (!exits) return;
+    const high = exits.exitHigh / 100, low = exits.exitLow / 100;
+    let changed = false;
+    // cash-outs first
+    for (const s of LAB_SETUPS.filter(x => x.cashOut)) {
+      const b = round.bets[s.id];
+      if (!b || b.pnl != null) continue;
+      const p = labPrices(b.dir, m);
+      if (p.sell == null) continue;
+      const realLow = p.buy != null && p.buy - p.sell <= LAB_GAP + 1e-9;
+      if (p.sell >= high - 1e-9 || (p.sell <= low + 1e-9 && realLow)) {
+        labClose(round, s.id, b.count * p.sell - labFee(b.count, p.sell) - b.cost - b.fee); changed = true;
+      }
+    }
+    // then buys: nothing in the last 2 minutes, and only setups that saw the round before their minute
+    const due = LAB_SETUPS.filter(s => !round.bets[s.id] && elapsed >= s.minute * 60e3 && left >= 2 * 60e3 && round.firstSeen < s.minute * 60e3);
+    if (due.length) {
+      if (!labCall || labCall.ticker !== m.ticker || now - labCall.at >= LAB_CALL_MS) {
+        labCall = { ticker: m.ticker, at: now, v: null };
+        const c = await deps.call().catch(() => null);
+        if (c && c.ticker === m.ticker) labCall.v = c;
+      }
+      const c = labCall.v;
+      if (c) {
+        const price = labPrices(c.direction, (await deps.market()) || m);
+        for (const s of due) {
+          if (s.sure && !(c.chancePct >= s.sure)) continue;
+          if (price.buy == null || price.sell == null || price.buy - price.sell > LAB_GAP + 1e-9 || price.buy >= high - 1e-9) continue;
+          if (s.cashOut && price.sell <= low + 1e-9) continue;
+          let n = Math.floor(LAB_STAKE / price.buy);
+          while (n > 0 && n * price.buy + labFee(n, price.buy) > LAB_STAKE + 1e-9) n--;
+          if (n < 1) continue;
+          round.bets[s.id] = { dir: c.direction, chance: c.chancePct, price: price.buy, count: n, cost: money2(n * price.buy), fee: labFee(n, price.buy) };
+          changed = true;
+        }
+      }
+    }
+    if (changed) save();
+  } finally { labBusy = false; }
+}
+// After a round ends, every pretend bet still held is paid by the real Kalshi result.
+const labAsked = {};
+async function labSettle(now) {
+  const L = lab();
+  for (const round of [...L.open]) {
+    if (Date.parse(round.closeTime) > now) continue;
+    const bets = Object.entries(round.bets);
+    if (bets.some(([, b]) => b.pnl == null)) {
+      if (now - (labAsked[round.ticker] || 0) < 30e3) continue;
+      labAsked[round.ticker] = now;
+      const winner = await require("./kalshi-flips").roundResult(round.ticker).catch(() => null);
+      if (!winner) { if (now - Date.parse(round.closeTime) < 86400e3) continue; }
+      else for (const [id, b] of bets) if (b.pnl == null) labClose(round, id, (b.dir === winner ? b.count : 0) - b.cost - b.fee);
+    }
+    if (bets.length) L.rounds++;
+    delete labAsked[round.ticker];
+    L.open.splice(L.open.indexOf(round), 1);
+    save();
+  }
+}
+function labReport() {
+  if (!remoteLoaded) return null;
+  const L = lab();
+  const setups = LAB_SETUPS.map(s => {
+    const t = L.totals[s.id] || { bets: 0, wins: 0, profit: 0, spent: 0, squares: 0 }, n = t.bets;
+    const mean = n ? t.profit / n : 0, variance = n > 1 ? Math.max(0, (t.squares - n * mean * mean) / (n - 1)) : 0;
+    return { id: s.id, name: s.name, bets: n, wins: t.wins, winPct: n ? r1((t.wins / n) * 100) : null, profit: t.profit, spent: t.spent,
+      returnPct: t.spent ? r1((t.profit / t.spent) * 100) : null,
+      // "proven" = enough bets and the average profit is above zero by 2 standard errors
+      proven: n >= LAB_PROOF && mean - 2 * Math.sqrt(variance / n) > 0 };
+  });
+  const enough = setups.filter(s => s.bets >= LAB_PROOF).sort((a, b) => b.returnPct - a.returnPct);
+  return { picks: tallyOf(S.records.filter(x => x.lab), "kalshiCallOutcome"), since: L.since, rounds: L.rounds, stake: LAB_STAKE, needed: LAB_PROOF, setups, best: enough.length ? enough[0].id : null };
+}
+let labStarted = false;
+function labStart(deps) {
+  if (labStarted) return;
+  labStarted = true;
+  const t = setInterval(() => labStep(deps).catch(e => console.warn("[paper-lab]", e.message)), 5000);
+  if (t.unref) t.unref();
+}
+
 // ---------- reports ----------
 function report(limit = 10) {
   const t = S.totals;
@@ -788,10 +918,12 @@ function report(limit = 10) {
     learnedWeights: Object.entries(S.weights).map(([k, v]) => ({ input: k, weight: +v.toFixed(3) })).sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight)),
     allInVerdictRecord: allInRecord(false),
     allInAutoRecord: allInRecord(true),
-    yourCalls: tallyOf(S.records.filter(x => !x.auto), "kalshiCallOutcome"),
-    autoCalls: tallyOf(S.records.filter(x => x.auto), "kalshiCallOutcome"),
+    yourCalls: tallyOf(scored().filter(x => !x.auto), "kalshiCallOutcome"),
+    autoCalls: tallyOf(scored().filter(x => x.auto), "kalshiCallOutcome"),
     bestTime: bestTime(),
     priceMatch: priceGap(),
+    paperLab: labReport(),
+    testLabCalls: tallyOf(S.records.filter(x => x.lab), "kalshiCallOutcome"),
     money: { allIn: moneyRecord("allIn"), kalshi: moneyRecord("kalshi") },
     strongCalls: { atLeastPct: STRONG_PCT, yours: { allIn: strongRecord("allIn", false), kalshi: strongRecord("kalshi", false) },
       auto: { allIn: strongRecord("allIn", true), kalshi: strongRecord("kalshi", true) } },
@@ -800,14 +932,14 @@ function report(limit = 10) {
     learnedCallStatus: gate(),
     learnedVsTargetCall: gate("target"),
     targetCall: (() => {
-      const d = S.records.filter(x => x.targetOutcome);
+      const d = scored().filter(x => x.targetOutcome);
       const w = d.filter(x => x.targetOutcome === "WIN").length;
       return { graded: d.length, rightPct: d.length ? r1((w / d.length) * 100) : null, byChance: targetCalibration() };
     })(),
     recent: S.records.slice(-limit).reverse().map(x => ({
       askedAt: new Date(x.askedAt).toISOString(), ticker: x.ticker, interval: x.interval,
       direction: x.kalshiCallDirection || x.finalDirection || x.direction, modelDirection: x.direction,
-      auto: !!x.auto, kalshiCallBy: x.kalshiCallBy || null, allInDirection: x.allInDirection || null, allInOutcome: x.allInOutcome || null,
+      auto: !!x.auto, lab: !!x.lab, kalshiCallBy: x.kalshiCallBy || null, allInDirection: x.allInDirection || null, allInOutcome: x.allInOutcome || null,
       allInUpPct: x.allInUpPct ?? null, minutesLeftWhenCalled: x.minutesLeftExact ?? x.minutesLeft ?? null, target: x.kalshiTarget, targetUpPct: x.targetUpPct ?? null, targetOutcome: x.targetOutcome || null, decidedBy: x.decidedBy || "model", modelOutcome: x.modelOutcome || null,
       upPct: x.upPct, downPct: x.downPct, btcPrice: x.btcPrice, winner: x.winner, outcome: x.outcome, why: x.why
     })),
@@ -849,8 +981,8 @@ function register(app) {
 
 // The bot's most recent Kalshi call in one round (read by kalshi-context.js).
 function lastCall(ticker) {
-  for (let i = S.records.length - 1; i >= 0; i--) if (S.records[i].ticker === ticker) return S.records[i];
+  for (let i = S.records.length - 1; i >= 0; i--) if (S.records[i].ticker === ticker && !S.records[i].lab) return S.records[i];
   return null;
 }
 
-module.exports = { lastCall, addTick, priceGap, offsetFor, register, record, decide, targetCall, forPrediction, resolveDue, report };
+module.exports = { labStart, labStep, labReport, lastCall, addTick, priceGap, offsetFor, register, record, decide, targetCall, forPrediction, resolveDue, report };
