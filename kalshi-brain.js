@@ -77,6 +77,48 @@ function tunedSigma(closes) {
   return s > 0 ? { sigma: s / v.scale, name: v.name, scale: v.scale } : null;
 }
 
+// ---------- how big the next moves are likely to be ----------
+// Six measures of how much BTC is moving (last 15 and 60 minutes, from closes and from each minute's high and low, and
+// two that lean on the newest minutes), with a slightly heavier-tailed curve than the plain bell curve for surprise
+// jumps. The numbers were fitted on the 4 months of 1-minute BTC up to 2026-12-24. Tested on rounds it was not fitted
+// on (about 40,000, in six periods) it gave more accurate chances than the plain 60-minute measure in every period. It
+// changes how sure the chance is, not which side of the target is ahead.
+const SIZE = { base: -1.73834, s60: -0.30598, s15: -0.43305, p15: 0.49356, p60: 0.30259, e5: 0.37734, e20: 0.31842, tails: 8.07745 };
+function moveSize(candles) {
+  const cs = (candles || []).filter(c => c && c.c > 0 && c.h > 0 && c.l > 0 && c.h >= c.l);
+  if (cs.length < 100) return null;
+  const rets = [];
+  for (let i = 1; i < cs.length; i++) rets.push(Math.log(cs[i].c / cs[i - 1].c));
+  const range = k => Math.sqrt(cs.slice(-k).reduce((a, c) => a + Math.log(c.h / c.l) ** 2, 0) / k / (4 * Math.LN2));
+  const recent = half => { const a = 1 - Math.pow(0.5, 1 / half); return Math.sqrt(rets.reduce((v, r) => a * r * r + (1 - a) * v, 0)); };
+  const m = { s60: stdev(rets.slice(-60)), s15: stdev(rets.slice(-15)), p15: range(15), p60: range(60), e5: recent(5), e20: recent(20) };
+  if (!(m.s60 > 0)) return null;                    // a feed that is not moving: no reading
+  let lg = SIZE.base;
+  for (const k of Object.keys(m)) lg += SIZE[k] * Math.log(Math.max(m[k], 1e-6));
+  const sigma = Math.exp(lg);
+  return sigma > 0 && Number.isFinite(sigma) ? { sigma, tails: SIZE.tails } : null;
+}
+// Chance of being below z on the heavier-tailed (Student t) curve.
+function tailCdf(z, nu) {
+  const lgam = x => { const c = [76.18009172947146, -86.50532032941677, 24.01409824083091, -1.231739572450155, 0.001208650973866179, -0.000005395239384953]; let y = x, t = x + 5.5, s = 1.000000000190015; t -= (x + 0.5) * Math.log(t); for (const k of c) s += k / ++y; return -t + Math.log(2.5066282746310005 * s / x); };
+  const frac = (a, b, x) => {                        // continued fraction for the incomplete beta function
+    const tiny = 1e-30; let c = 1, d = 1 - (a + b) * x / (a + 1); d = 1 / (Math.abs(d) < tiny ? tiny : d); let h = d;
+    for (let m = 1; m <= 200; m++) {
+      let del = 1;
+      for (const aa of [m * (b - m) * x / ((a - 1 + 2 * m) * (a + 2 * m)), -(a + m) * (a + b + m) * x / ((a + 2 * m) * (a + 1 + 2 * m))]) {
+        d = 1 + aa * d; d = 1 / (Math.abs(d) < tiny ? tiny : d); c = 1 + aa / c; if (Math.abs(c) < tiny) c = tiny; del = d * c; h *= del;
+      }
+      if (Math.abs(del - 1) < 1e-12) break;
+    }
+    return h;
+  };
+  if (z === 0) return 0.5;
+  const x = nu / (nu + z * z), a = nu / 2, b = 0.5;
+  const front = Math.exp(lgam(a + b) - lgam(a) - lgam(b) + a * Math.log(x) + b * Math.log(1 - x));
+  const ib = x < (a + 1) / (a + b + 2) ? front * frac(a, b, x) / a : 1 - front * frac(b, a, 1 - x) / b;
+  return z > 0 ? 1 - ib / 2 : ib / 2;
+}
+
 // Features at the moment price = closes[closes.length-1], from the last 61+ one-minute closes.
 function featuresAt(closes, price, target, minutesLeft) {
   const n = closes.length;
@@ -219,4 +261,4 @@ async function evaluate({ deps, price, target, minutesLeft }) {
 }
 
 function status() { return model; }
-module.exports = { train, evaluate, status, tunedSigma, _featuresAt: featuresAt, _buildSamples: buildSamples };
+module.exports = { train, evaluate, status, tunedSigma, moveSize, tailCdf, _featuresAt: featuresAt, _buildSamples: buildSamples };

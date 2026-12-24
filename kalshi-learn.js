@@ -220,13 +220,25 @@ function finalMinuteChance(closeTime, price, target, sigma, now) {
   return { p: normCdf(Math.log(price / needed) / spread), seen, donePct: Math.round(done * 100) };
 }
 
+// Live safety check on the six-measure move size: if on your own graded rounds (at least 200) the plain measure gave
+// clearly more accurate chances (2 standard errors), the plain one takes over again, by itself.
+function sizeCheck() {
+  const seen = new Set();
+  const done = scored().filter(x => x.winner && x.plainUpPct != null && x.sizedUpPct != null && !seen.has(x.ticker) && seen.add(x.ticker)).slice(-500);
+  const loss = (pct, up) => -Math.log(clamp(up ? pct / 100 : 1 - pct / 100, 0.01, 0.99));
+  const d = done.map(x => loss(x.sizedUpPct, x.winner === "UP") - loss(x.plainUpPct, x.winner === "UP"));
+  const n = d.length, mean = n ? d.reduce((a, b) => a + b, 0) / n : 0;
+  const sd = n > 1 ? Math.sqrt(d.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1)) : 0;
+  return { rounds: n, needed: 200, revert: n >= 200 && sd > 0 && mean / (sd / Math.sqrt(n)) >= 2, sixMeasureError: n ? +(done.reduce((a, x) => a + loss(x.sizedUpPct, x.winner === "UP"), 0) / n).toFixed(4) : null, plainError: n ? +(done.reduce((a, x) => a + loss(x.plainUpPct, x.winner === "UP"), 0) / n).toFixed(4) : null };
+}
+
 // Chance BTC finishes at or above Kalshi's target. Never throws; returns { available:false, reason } if it can't tell.
 async function targetCall({ deps, symbol, price, L, now, priceFrom, offset }) {
   try {
     if (!L || L.target == null || !price || !L.closeTime) return { available: false, reason: "Kalshi did not give a target price for this round." };
     const target = Number(L.target), minutesLeft = (Date.parse(L.closeTime) - now) / 60e3;
     if (!(minutesLeft > 0)) return { available: false, reason: "This Kalshi round is already closing." };
-    let sigma = null;
+    let sigma = null, size = null;
     try {
       const cs = await deps.getCandles(symbol, "1min");
       const c = (cs || []).filter(x => !x.t || x.t + 60e3 <= now).slice(-61).map(x => x.c).filter(v => v > 0);
@@ -237,6 +249,11 @@ async function targetCall({ deps, symbol, price, L, now, priceFrom, offset }) {
         sigma = Math.sqrt(rets.reduce((a, b) => a + (b - m) ** 2, 0) / (rets.length - 1));
       }
     } catch (_) {}
+    // The six-measure move size (kalshi-brain.js), from the same finished candles.
+    try {
+      const brain = require("./kalshi-brain");
+      size = brain.moveSize(((await deps.getCandles(symbol, "1min")) || []).filter(x => !x.t || x.t + 60e3 <= now));
+    } catch (_) {}
     let tuned = null;
     try {
       const closes = (await deps.getCandles(symbol, "1min") || []).filter(x => !x.t || x.t + 60e3 <= now).map(x => x.c).filter(v => v > 0);
@@ -246,20 +263,29 @@ async function targetCall({ deps, symbol, price, L, now, priceFrom, offset }) {
     if (!sigma) return { available: false, reason: "Could not read BTC's 1-minute moves right now, so the chance vs the target was not worked out." };
     // Kalshi settles on the average of the last 60 seconds: that average moves a little less than the final tick.
     const tEff = Math.max(minutesLeft - 2 / 3, 1 / 3);
+    const chanceWith = (sd, tails) => {
+      const z = Math.log(price / target) / (sd * Math.sqrt(tEff));
+      const last = minutesLeft < 1 ? finalMinuteChance(L.closeTime, price - (offset || 0), target, sd, now) : null;
+      return { z, last, p: clamp(last ? last.p : tails ? require("./kalshi-brain").tailCdf(z, tails) : normCdf(z), 0.01, 0.99) };   // nothing is certain
+    };
+    // Both the plain measure and the six-measure one are worked out and saved, so your real rounds can judge them.
+    const plain = chanceWith(sigma), better = size ? chanceWith(size.sigma, size.tails) : null;
+    const use = better && !sizeCheck().revert ? better : plain;
+    if (use === better) sigma = size.sigma;
     const spread = sigma * Math.sqrt(tEff);
-    const z = Math.log(price / target) / spread;
-    const last = minutesLeft < 1 ? finalMinuteChance(L.closeTime, price - (offset || 0), target, sigma, now) : null;
-    const pUp = clamp(last ? last.p : normCdf(z), 0.01, 0.99);   // nothing is certain
+    const { z, last, p: pUp } = use;
     const direction = pUp >= 0.5 ? "UP" : "DOWN";
     const distance = price - target, typicalMove = price * spread;
     return {
       available: true, target, price: +price, distance: +distance.toFixed(2), minutesLeft: r1(minutesLeft),
       typicalMoveDollars: +typicalMove.toFixed(2), z: +z.toFixed(3),
+      plainUpPct: r1(plain.p * 100), sizedUpPct: better ? r1(better.p * 100) : null,
       chanceUpPct: r1(pUp * 100), direction, chancePct: r1(Math.max(pUp, 1 - pUp) * 100),
       explain: `BTC is ${money(Math.abs(distance))} ${distance >= 0 ? "above" : "below"} the ${money(target)} target with ${r1(minutesLeft)} min left. ` +
         `BTC's typical move over that time right now is about ${money(typicalMove)}, so the chance it finishes ${direction === "UP" ? "at or above" : "below"} the target is ${r1(Math.max(pUp, 1 - pUp) * 100)}%.` +
         (last ? ` Final minute: ${last.donePct}% of it is already in, averaging ${money(last.seen)}.` : "") +
-        (tuned ? " The size of this % uses a volatility setting that tested better on past BTC rounds." : ""),
+        (use === better ? " The size of this % uses six measures of how much BTC is moving, which tested better on past rounds."
+          : tuned ? " The size of this % uses a volatility setting that tested better on past BTC rounds." : ""),
       note: (priceFrom ? `Price is the average of ${priceFrom.join(", ")}` : "Price is from one exchange") + (offset ? `, adjusted by ${offset > 0 ? "+" : "-"}${money(Math.abs(offset))} to match Kalshi's past settlement numbers` : "") + "; Kalshi settles on the CF Benchmarks index, which can still differ by a few dollars."
     };
   } catch (_) { return { available: false, reason: "Target chance unavailable." }; }
@@ -575,6 +601,7 @@ function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy
       finalDirection: finalDirection || direction, decidedBy: decidedBy || "model",
       targetDirection: tc && tc.available ? tc.direction : null, targetUpPct: tc && tc.available ? tc.chanceUpPct : null,
       targetZ: tc && tc.available ? tc.z : null, minutesLeftExact: tc && tc.available ? tc.minutesLeft : null,
+      plainUpPct: tc && tc.available ? tc.plainUpPct : null, sizedUpPct: tc && tc.available ? tc.sizedUpPct : null,
       kalshiCallDirection: kalshiCall ? kalshiCall.direction : null, kalshiCallBy: kalshiCall ? kalshiCall.by : null,
       kalshiCallChancePct: kalshiCall ? kalshiCall.chancePct : null,
       targetOutcome: null, kalshiCallOutcome: null,
@@ -1093,6 +1120,7 @@ function report(limit = 10) {
     priceMatch: priceGap(),
     paperLab: labReport(),
     slowLearner: slowProof(),
+    moveSize: sizeCheck(),
     inputCheck: S.inputCheck || { status: "Waiting for its first run (it needs " + CHECK_MIN + " graded rounds)." },
     testLabCalls: tallyOf(S.records.filter(x => x.lab), "kalshiCallOutcome"),
     money: { allIn: moneyRecord("allIn"), kalshi: moneyRecord("kalshi") },
