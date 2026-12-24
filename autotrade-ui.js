@@ -321,7 +321,7 @@
   const usd = v => "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const pc = v => (v == null ? "—" : v + "%");
   const cashButton = () => {
-    const open = now && now.trade && now.trade.status === "open" && Date.now() - got <= 10e3;
+    const open = now && now.trade && (now.trade.status === "open" || now.trade.status === "unconfirmed") && Date.now() - got <= 10e3;
     if ($("atCash").style) $("atCash").style.display = open ? "" : "none";
     $("atCash").textContent = "Cash out now" + (open && now.money && now.money.worth != null ? ` (about ${usd(now.money.worth)})` : "");
   };

@@ -556,14 +556,17 @@ async function resolveDue(deps, force) {
   for (const symbol of [...new Set(due.map(p => p.symbol))]) {
     // Up to 1000 candles come from the exchanges (where the entry price came from); 5000 only for older calls.
     const mine = due.filter(x => x.symbol === symbol), oldest = Math.min(...mine.map(x => x.resolvesAt));
-    let c;
+    let c, partial = false;
     try {
       c = await deps.getCandles(symbol, "1min", 1000, 60e3);
-      if (!c.length || c[0].t > oldest) c = await deps.getCandles(symbol, "1min", 5000, 120e3);
+      if (!c.length || c[0].t > oldest) {
+        // if the long history cannot be read, still grade everything the exchange candles cover; older calls wait
+        try { c = await deps.getCandles(symbol, "1min", 5000, 120e3); } catch (_) { partial = true; }
+      }
     } catch (_) { continue; }
     for (const p of mine) {
       if (!c.length) continue;                                                   // nothing came back: try again later
-      if (c[0].t > p.resolvesAt) { p.outcome = "VOID"; continue; }                // too old to check
+      if (c[0].t > p.resolvesAt) { if (!partial) p.outcome = "VOID"; continue; }  // too old to check
       const ex = c.find(x => x.t >= p.resolvesAt - 30e3);          // nearest minute, at most 30 s off
       if (!ex) continue;                                                         // not available yet
       if (ex.t - p.resolvesAt > 5 * 60e3) { p.outcome = "VOID"; continue; }      // market was closed
@@ -626,7 +629,11 @@ function liveShrink(symbol, interval) {
 
 // ---------- live data ----------
 async function getSeries(deps, symbol, interval) {
-  const hist = await deps.getCandles(symbol, interval, 5000, ttlFor(interval));
+  // The long history comes from the backup data service. If it is out of credits or down, use the 1000 candles the
+  // exchanges give, so a prediction still comes out of real data instead of an error.
+  let hist;
+  try { hist = await deps.getCandles(symbol, interval, 5000, ttlFor(interval)); }
+  catch (_) { hist = await deps.getCandles(symbol, interval, 1000, ttlFor(interval)); }
   const recent = await deps.getCandles(symbol, interval, 200, 30e3);
   const first = recent.length ? recent[0].t : Infinity;
   return hist.filter(c => c.t < first).concat(recent);
@@ -634,7 +641,8 @@ async function getSeries(deps, symbol, interval) {
 async function getHtf(deps, symbol, interval) {
   const h = HTF[interval];
   if (!h) return null;
-  try { return await deps.getCandles(symbol, h, 1500, ttlFor(interval)); } catch (_) { return null; }
+  try { return await deps.getCandles(symbol, h, 1500, ttlFor(interval)); } catch (_) {}
+  try { return await deps.getCandles(symbol, h, 1000, ttlFor(interval)); } catch (_) { return null; }
 }
 
 async function loadMarket(deps, symbol, interval) {
@@ -786,7 +794,7 @@ async function predictLive(deps, symbol, interval, opts = {}) {
         }
       } catch (_) {}
       let c1 = null;
-      if (!opts.auto) try { c1 = await deps.getCandles(symbol, "1min", 1500, 30e3); } catch (_) {}
+      if (!opts.auto) try { c1 = await deps.getCandles(symbol, "1min", 1500, 30e3).catch(() => deps.getCandles(symbol, "1min", 1000, 30e3)); } catch (_) {}
       rp.hits = revprice.reversalHitsFor(log, symbol, interval);
       if (!opts.auto) try { rp.recentMarket = revprice.recent({ tf: mk.closed, c1, rp }); } catch (_) { rp.recentMarket = { available: false, reason: "Could not be counted right now." }; }
       try {

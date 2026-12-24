@@ -220,9 +220,37 @@ async function sellNow(t, price, why) {
   }
 }
 
+// ---------- an order Kalshi never confirmed ----------
+// Asks Kalshi what is really held. If the contracts are there, it becomes a normal open trade, so the Cash out button and
+// your cash out numbers work on it. If nothing shows, it stays as it is and no second order is ever sent this round.
+async function confirmOrder(t) {
+  const pos = await positionOf(t.ticker, t.mode), n = t.direction === "UP" ? pos : -pos;
+  if (!(n > 0) || t.status !== "unconfirmed") return false;
+  t.count = Math.min(n, t.count);
+  try {                                     // the price it really paid, when Kalshi lists it
+    const f = await kalshi("GET", `/portfolio/fills?ticker=${t.ticker}&limit=100`, null, t.mode);
+    let got = 0, sum = 0;
+    for (const x of f.fills || []) {
+      const c = Number(x.count_fp ?? x.count ?? 0), yes = Number(x.yes_price_dollars);
+      if (c > 0 && yes > 0 && yes < 1) { got += c; sum += c * (t.direction === "UP" ? yes : 1 - yes); }
+    }
+    if (got > 0) t.costPer = +(sum / got).toFixed(4);
+  } catch (_) {}
+  t.cost = cents(t.count * t.costPer); t.fee = feeFor(t.count, t.costPer); t.status = "open";
+  delete good[t.mode]; delete seen[t.mode];
+  S.note = `Kalshi shows the order went through: ${t.count} ${t.direction} contract(s). Cash out is watching it.`;
+  save();
+  return true;
+}
+
 // ---------- cash out ----------
 // Runs even while paused, so a trade that is already open stays protected.
 async function watch() {
+  for (const t of S.trades.filter(x => x.status === "unconfirmed" && creds(x.mode).id && Date.parse(x.closeTime) > Date.now())) {
+    if (Date.now() - (t.checkedAt || t.at) < 2000) continue;
+    t.checkedAt = Date.now();
+    try { await confirmOrder(t); } catch (_) {}   // try again in a moment
+  }
   for (const t of S.trades.filter(x => x.status === "open" && creds(x.mode).id && Date.parse(x.closeTime) > Date.now())) {
     try {
       // A sell that Kalshi never confirmed: see what is really still held before doing anything else.
@@ -694,8 +722,9 @@ function register(app, opts) {
     if (busy || watching) return res.status(409).json({ error: "The bot is finishing a step. Tap Cash out again." });
     busy = true; watching = true;
     try {
-      const t = S.trades.find(x => x.status === "open" && x.ticker === req.body.ticker && x.mode === req.body.mode && Date.parse(x.closeTime) > Date.now());
+      const t = S.trades.find(x => (x.status === "open" || x.status === "unconfirmed") && x.ticker === req.body.ticker && x.mode === req.body.mode && Date.parse(x.closeTime) > Date.now());
       if (!t) return res.status(400).json({ error: "There is no open trade to cash out." });
+      if (t.status === "unconfirmed" && !(await confirmOrder(t))) return res.status(400).json({ error: "Kalshi does not show any contracts held for this order, so there is nothing to sell. Check your Kalshi app." });
       if (t.selling) return res.status(409).json({ error: "A sale is still being checked. Try again in a few seconds." });
       const m = (await kalshi("GET", `/markets/${t.ticker}`, null, t.mode)).market, price = m && sellPrice(t.direction, m);
       if (price == null) return res.status(400).json({ error: "Nobody is buying your side on Kalshi right now, so it could not sell." });
