@@ -164,6 +164,13 @@ function bookSale(t, n, per) {
   t.proceeds = cents((t.proceeds || 0) + n * per);
   t.sellFee = cents((t.sellFee || 0) + feeFor(n, per));
 }
+// Kalshi demo's buyers vanish for a second at a time, leaving a lone 1-cent offer while the real price has not moved.
+// A sale offer only counts when the price to BUY your side is close to it. MAX_GAP is that distance.
+const MAX_GAP = 0.15;
+const realOffer = (direction, m) => {
+  const sell = sellPrice(direction, m), buy = buyCost(direction, m);
+  return sell != null && buy != null && buy - sell <= MAX_GAP + 1e-9;
+};
 // What your side can be sold for right now, 0-1 (null when nobody is buying).
 function sellPrice(direction, m) {
   const y = Number(direction === "UP" ? m.yes_bid_dollars : m.yes_ask_dollars);
@@ -180,8 +187,8 @@ async function positionOf(ticker, acct) {
 async function sellNow(t, price, why) {
   const up = t.direction === "UP";
   // Kalshi sells at the best price there is. This is only the lowest it will accept, so a price that slips while the
-  // order is on its way still sells: 2 points for your high number, 3 for the button, 10 for your low number.
-  const floor = Math.max(0.01, +(price - (why === "high" ? 0.02 : why === "low" ? 0.10 : 0.03)).toFixed(4));
+  // order is on its way still sells: 2 points for your high number, 3 for the button, 5 for your low number.
+  const floor = Math.max(0.01, +(price - (why === "high" ? 0.02 : why === "low" ? 0.05 : 0.03)).toFixed(4));
   const yesPrice = up ? floor : 1 - floor;
   t.selling = { price, why };
   if (!(await save())) { delete t.selling; S.note = "Could not save to Upstash, so nothing was sold."; return 0; }
@@ -229,7 +236,7 @@ async function watch() {
       const price = m && sellPrice(t.direction, m);
       if (price == null) continue;
       const pctNow = price * 100;
-      const why = pctNow >= S.exitHigh - 1e-9 ? "high" : pctNow <= S.exitLow + 1e-9 ? "low" : null;
+      const why = pctNow >= S.exitHigh - 1e-9 ? "high" : pctNow <= S.exitLow + 1e-9 && realOffer(t.direction, m) ? "low" : null;
       if (!why) continue;
       await sellNow(t, price, why);
     } catch (e) { S.note = e.message || "Cash-out check failed."; }
@@ -649,6 +656,7 @@ function register(app, opts) {
       if (t.selling) return res.status(409).json({ error: "A sale is still being checked. Try again in a few seconds." });
       const m = (await kalshi("GET", `/markets/${t.ticker}`, null, t.mode)).market, price = m && sellPrice(t.direction, m);
       if (price == null) return res.status(400).json({ error: "Nobody is buying your side on Kalshi right now, so it could not sell." });
+      if (!realOffer(t.direction, m)) return res.status(400).json({ error: `Kalshi's buyers dropped away for a moment (only ${(price * 100).toFixed(0)}% offered), so it did not sell that low. Tap Cash out again.` });
       const n = held(t), filled = await sellNow(t, price, "manual");
       if (!filled) return res.status(400).json({ error: S.note.startsWith("Cashed") || !/cash out|sold|confirm/i.test(S.note) ? "Nothing sold: the price moved. Tap Cash out again." : S.note });
       res.json({ ...(await status()), cashed: { filled, of: n, pnl: t.status === "settled" ? t.pnl : null } });
