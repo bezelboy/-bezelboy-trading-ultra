@@ -789,6 +789,7 @@ async function predictLive(deps, symbol, interval, opts = {}) {
         rp.expectedEnd.scoreboardCheck = revprice.verdictFor(log, symbol, interval);
         rp.expectedEnd.hits = revprice.hitsFor(log, symbol, interval);
       } catch (_) { rp.expectedEnd = { available: false, reason: "Could not be worked out right now." }; }
+      try { revprice.applyShift(rp, log, symbol, interval); } catch (_) {} // learned from how far off earlier prices were
     }
     if (rev.info) rev.info.priceLevels = rp;
   }
@@ -863,9 +864,9 @@ function recordPrediction(r, symbol, interval, now, direction, grade) {
       rv: r.rev.log,                        // the reversal chance and its inputs, so it can be checked and re-learned
       ab: r.ab,                             // the same prediction recomputed with each upgrade switched off (see ab.js)
       ex: r.exLog, cal: r.calLog,
-      pe: r.rp && r.rp.expectedEnd && r.rp.expectedEnd.available ? { price: r.rp.expectedEnd.expectedPrice, movePct: +((r.up ? 1 : -1) * r.rp.expectedEnd.expectedMovePct).toFixed(5), lo: Math.min(...r.rp.expectedEnd.range), hi: Math.max(...r.rp.expectedEnd.range) } : null,
+      pe: r.rp && r.rp.expectedEnd && r.rp.expectedEnd.available ? { price: r.rp.expectedEnd.expectedPrice, raw: r.rp.expectedEnd.rawPrice, movePct: +((r.up ? 1 : -1) * r.rp.expectedEnd.expectedMovePct).toFixed(5), lo: Math.min(...r.rp.expectedEnd.range), hi: Math.max(...r.rp.expectedEnd.range) } : null,
       rp: r.rp && r.rp.mostLikelyReversalPrice ? {      // the named reversal price, so the scoreboard can check it later
-        price: r.rp.mostLikelyReversalPrice.price, lo: r.rp.mostLikelyReversalPrice.zone[0], hi: r.rp.mostLikelyReversalPrice.zone[1],
+        price: r.rp.mostLikelyReversalPrice.price, raw: r.rp.mostLikelyReversalPrice.rawPrice, lo: r.rp.mostLikelyReversalPrice.zone[0], hi: r.rp.mostLikelyReversalPrice.zone[1],
         reachPct: r.rp.mostLikelyReversalPrice.chanceItReachesThisPct, ratePct: r.rp.mostLikelyReversalPrice.chanceItTurnsHerePct,
         fail: r.rp.ifTheCallFails ? r.rp.ifTheCallFails.middleHalfRange : null
       } : null
@@ -977,6 +978,15 @@ function startAutoKalshi(deps) {
 function registerLearner(app, deps) {
   loadRemoteLog();
   startAutoKalshi(deps);
+  // Auto-trading (kalshi-autotrade.js): off until Start is pressed. Its calls are recorded and learned from like the automatic ones.
+  require("./kalshi-autotrade").register(app, { makeCall: async () => {
+    const r = await predictLive(deps, "BTC/USD", "15min", { auto: true });
+    if (r.stale) return null;
+    const kalshi = await kalshiFor("BTC/USD");
+    await kalshiLearnFor(kalshi, r, "15min", r.up ? "UP" : "DOWN", Date.now(), deps, "BTC/USD", true);
+    const c = kalshi && kalshi.call;
+    return c && kalshi.live ? { ticker: kalshi.live.ticker, direction: c.direction, chancePct: c.chancePct } : null;
+  } });
   memory.init();
   kctx.init();
   upgrades.init();

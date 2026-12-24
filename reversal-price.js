@@ -312,6 +312,53 @@ function reversalHitsFor(log, symbol, interval) {
   };
 }
 
+// Learning from the within $25 / $50 results. kind "pe" = expected end price, "rp" = reversal price. Every finished
+// prediction shows how far off the price was (measured from the price before any learned shift). The typical miss is
+// added to the next price ONLY if, on at least 30 finished predictions, shifting each by the typical miss of the ones
+// before it would have landed MORE of them within $25 / $50 (and no fewer on either). Capped at 0.1%. BTC/USD only.
+// It never changes UP / DOWN.
+const SHIFT_NEEDED = 30;
+function shiftFor(log, symbol, interval, kind) {
+  const actual = p => (kind === "pe" ? p.exitPrice : p.rp.turnedAt);
+  const d = log.filter(p => p.symbol === symbol && p.interval === interval && p[kind] && Number.isFinite(p[kind].price))
+    .map(p => ({ a: actual(p), b: Number.isFinite(p[kind].raw) ? p[kind].raw : p[kind].price }))
+    .filter(x => Number.isFinite(x.a) && x.b > 0).slice(-300);
+  const gaps = d.map(x => (x.a - x.b) / x.b);
+  const median = a => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+  const cap = v => Math.max(-0.001, Math.min(0.001, v));
+  const out = { learnedFrom: d.length, needed: SHIFT_NEEDED, used: false, shift: 0 };
+  if (symbol !== "BTC/USD" || d.length < SHIFT_NEEDED) return out;
+  const t = { n: 0, b25: 0, a25: 0, b50: 0, a50: 0 };
+  for (let i = 20; i < d.length; i++) {
+    const before = Math.abs(d[i].a - d[i].b), after = Math.abs(d[i].a - d[i].b * (1 + cap(median(gaps.slice(0, i)))));
+    t.n++;
+    if (before <= 25) t.b25++; if (after <= 25) t.a25++;
+    if (before <= 50) t.b50++; if (after <= 50) t.a50++;
+  }
+  out.test = { tested: t.n, within25Before: t.b25, within25After: t.a25, within50Before: t.b50, within50After: t.a50 };
+  if (t.a25 >= t.b25 && t.a50 >= t.b50 && t.a25 + t.a50 > t.b25 + t.b50) { out.used = true; out.shift = cap(median(gaps)); }
+  return out;
+}
+// Moves the named price (and its range / zone) by the learned shift. Keeps the unshifted price for the next lesson.
+function applyShift(rp, log, symbol, interval) {
+  if (symbol !== "BTC/USD") return;
+  const move = (v, s) => rnd(v * (1 + s), v);
+  const e = rp.expectedEnd;
+  if (e && e.available) {
+    const l = shiftFor(log, symbol, interval, "pe");
+    e.rawPrice = e.expectedPrice;
+    if (l.used) { e.expectedPrice = move(e.expectedPrice, l.shift); e.range = e.range.map(v => move(v, l.shift)); }
+    e.learning = { ...l, dollars: +(e.expectedPrice - e.rawPrice).toFixed(2) };
+  }
+  const m = rp.mostLikelyReversalPrice;
+  if (m && Number.isFinite(m.price)) {
+    const l = shiftFor(log, symbol, interval, "rp");
+    m.rawPrice = m.price;
+    if (l.used) { m.price = move(m.price, l.shift); if (Array.isArray(m.zone)) m.zone = m.zone.map(v => move(v, l.shift)); }
+    rp.learning = { ...l, dollars: +(m.price - m.rawPrice).toFixed(2) };
+  }
+}
+
 // Does the end-price estimate beat "price just stays where it was" on THIS market's finished predictions?
 function verdictFor(log, symbol, interval) {
   const d = log.filter(p => p.symbol === symbol && p.interval === interval && p.pe && p.pe.errPct != null);
@@ -387,4 +434,4 @@ function summary(log) {
   };
 }
 
-module.exports = { compute, recent, rerank, learnFrom, hitsFor, reversalHitsFor, verdictFor, endPrice, check, summary };
+module.exports = { compute, recent, rerank, learnFrom, hitsFor, reversalHitsFor, shiftFor, applyShift, verdictFor, endPrice, check, summary };

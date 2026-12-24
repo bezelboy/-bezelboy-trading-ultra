@@ -140,6 +140,13 @@
   }
   // "Out of N tested: X right, Y wrong, Z% right" for each distance from the named price.
   function hitLines(h) {
+  function learnLine(l) {
+    if (!l) return "";
+    const t = l.learnedFrom < l.needed ? `learning, ${l.learnedFrom} of ${l.needed} finished predictions` :
+      l.used ? `learned from ${l.learnedFrom} finished predictions: moved ${l.dollars > 0 ? "+" : ""}${l.dollars} dollars (in testing, within $25 went ${l.test.within25Before} to ${l.test.within25After} and within $50 ${l.test.within50Before} to ${l.test.within50After} of ${l.test.tested})` :
+      `checked ${l.learnedFrom} finished predictions: moving the price would not have landed more within $25 / $50, so not moved`;
+    return `<small><b>Learning:</b> ${esc(t)}</small>`;
+  }
     const row = (name, x) => !x ? "" : `<br><b>${esc(name)}:</b> out of ${esc(h.tested)} tested, ${esc(x.count)} right and ${esc(h.tested - x.count)} wrong (${esc(x.pct)}% right)`;
     const side = (up, down) => !up || !down ? "" : `<br>&nbsp;&nbsp;higher ${esc(up.count)} (${esc(up.pct)}%) · lower ${esc(down.count)} (${esc(down.pct)}%)`;
     return row("Direct (within $1)", h.direct) + row("Exact to the cent", h.exact) + row("Within $50", h.within50) + side(h.higher50, h.lower50) +
@@ -152,7 +159,7 @@
     const h = e.hits;
     const hits = !h ? "" : !h.tested ? `<small>How close it lands: no finished predictions on this timeframe yet.</small>`
       : `<small><b>How close it has landed (this timeframe):</b>${hitLines(h)}</small>`;
-    return section("Expected price at the end", `<div class="rv-num">${esc(e.expectedPrice)}</div><div class="meter-label">Likely range ${esc(Math.min(...e.range))} to ${esc(Math.max(...e.range))}</div>${hits}<small>${esc(e.meaning)}</small>${e.learnedScale && e.learnedScale !== 1 ? `<small>Adjusted by ${esc(e.learnedScale)}x from what finished predictions on this market showed.</small>` : ""}${e.scoreboardCheck ? `<small><b>${esc(e.scoreboardCheck.state === "proven" ? "Proven" : e.scoreboardCheck.state === "notBeating" ? "Not beating a guess" : "Unproven")}:</b> ${esc(e.scoreboardCheck.text)}</small>` : ""}`);
+    return section("Expected price at the end", `<div class="rv-num">${esc(e.expectedPrice)}</div><div class="meter-label">Likely range ${esc(Math.min(...e.range))} to ${esc(Math.max(...e.range))}</div>${hits}${learnLine(e.learning)}<small>${esc(e.meaning)}</small>${e.learnedScale && e.learnedScale !== 1 ? `<small>Adjusted by ${esc(e.learnedScale)}x from what finished predictions on this market showed.</small>` : ""}${e.scoreboardCheck ? `<small><b>${esc(e.scoreboardCheck.state === "proven" ? "Proven" : e.scoreboardCheck.state === "notBeating" ? "Not beating a guess" : "Unproven")}:</b> ${esc(e.scoreboardCheck.text)}</small>` : ""}`);
   }
   function priceSection(pl, d_interval) {
     if (!pl) return "";
@@ -165,6 +172,7 @@
       : `<small><b>How close price has turned to it (this timeframe):</b>${hitLines(rh)}</small>`;
     return section("Reversal price", `
       ${revHits}
+      ${learnLine(pl.learning)}
       ${m ? `<div class="rv-num">${esc(m.price)}</div>
         <div class="meter-label">Most likely turning price${m.chanceItTurnsHerePct != null ? " · levels like this turned " + esc(m.chanceItTurnsHerePct) + "%" : ""}</div>
         <small>${esc(m.meaning)} Chance price reaches it before this timeframe ends: about ${esc(m.chanceItReachesThisPct)}%.</small>
