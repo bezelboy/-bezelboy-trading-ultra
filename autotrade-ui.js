@@ -31,7 +31,7 @@
     <label for="atLow">Cash out when it drops to: <b id="atLowV"></b></label>
     <input id="atLow" type="range" min="1" max="100" step="1" style="width:100%">
     <p><small id="atExitNote"></small></p>
-    <button id="atExits" class="primary" style="display:none"></button>
+    <button id="atExits" class="primary">Confirm cash out numbers</button>
     <button id="atWait" class="primary">Wait for better price: …</button>
     <p><small id="atWaitNote"></small></p>
     <label for="atBuy">Buy in early at: <b id="atBuyV"></b> or lower</label>
@@ -116,22 +116,27 @@
   let botExits = null;
   function drawExits(high, low) {
     if (typeof high === "number" && typeof low === "number") botExits = { high, low };
+    const h = +$("atHigh").value, l = +$("atLow").value;
+    // The button is always there: before, during and after a trade.
+    $("atExits").textContent = botExits && h === botExits.high && l === botExits.low ? `Confirm cash out ${h}% / ${l}%` : `Change cash out to ${h}% / ${l}%`;
     if (!botExits) return;
-    const h = +$("atHigh").value, l = +$("atLow").value, differs = h !== botExits.high || l !== botExits.low;
+    const differs = h !== botExits.high || l !== botExits.low;
     $("atExitNote").textContent = `The bot sells by itself at ${botExits.high}% or ${botExits.low}%.` + (differs ? " Your sliders are different: tap the button to use them." : "");
-    if ($("atExits").style) $("atExits").style.display = differs ? "" : "none";
-    $("atExits").textContent = `Change cash out to ${h}% / ${l}%`;
   }
   ["atHigh", "atLow"].forEach(id => $(id).addEventListener("input", () => drawExits()));
   $("atExits").addEventListener("click", async () => {
     if (noPin()) return;
     const high = +$("atHigh").value, low = +$("atLow").value, sell = now && now.trade ? now.sellPct : null;
-    if (sell != null && (sell >= high || sell <= low) && !confirm(`Your side sells for ${sell}% right now, so ${high}% / ${low}% will SELL your trade immediately. Change it?`)) return;
+    if (low >= high) { alert("NOT changed. The low number must be under the high number."); return; }
+    const sellsNow = sell != null && (sell >= high || sell <= low) ? `\nYour side sells for ${sell}% right now, so this will SELL your trade immediately.` : "";
+    if (!confirm(`Cash out automatically at ${high}% or ${low}%?${sellsNow}`)) return;
+    say("Saving your cash out numbers…");
     const data = await call("exits", { exitHigh: high, exitLow: low });
     if (!data) { alert("NOT changed. " + $("atMsg").textContent); return; }
     if (now && now.auto) { now.auto.exitHigh = data.exitHigh; now.auto.exitLow = data.exitLow; }
     drawExits(data.exitHigh, data.exitLow);
-    alert(`Cash out changed. It now sells at ${data.exitHigh}% or ${data.exitLow}%.`);
+    say(`✅ Cash out set: ${data.exitHigh}% or ${data.exitLow}%.`);
+    alert(`✅ CONFIRMED. It went through: the bot now sells at ${data.exitHigh}% or ${data.exitLow}%.`);
     pullNow();
   });
   // Your buy-in price. The setting lives on the server, so it holds while the app is closed.
@@ -223,7 +228,7 @@
     drawExits(s.exitHigh, s.exitLow);
     $("atMode").textContent = s.mode === "live" ? "REAL MONEY" : "PRACTICE";
     const r = s.record;
-    const rows = s.recent.map(t => `<li>${e(new Date(t.at).toLocaleString())}: ${e(t.direction)} · ${e(money(t.cost + t.fee))} · ${t.status === "settled" ? (t.won ? "RIGHT " : "WRONG ") + e(money(t.pnl)) + (t.exit ? " · cashed out " + e(t.exit) : "") : e(t.status === "open" ? "open" : t.status === "unconfirmed" ? "not confirmed yet" : t.status)}${t.review ? `<br><small>${e(t.review)}</small>` : ""}</li>`).join("");
+    const rows = s.recent.map(t => `<li>${e(new Date(t.at).toLocaleString())}: ${e(t.direction)}${t.manual ? " · bought by you" : t.added ? " · you added money" : ""} · ${e(money(t.cost + t.fee))} · ${t.status === "settled" ? (t.won ? "RIGHT " : "WRONG ") + e(money(t.pnl)) + (t.exit ? " · cashed out " + e(t.exit) : "") : e(t.status === "open" ? "open" : t.status === "unconfirmed" ? "not confirmed yet" : t.status)}${t.review ? `<br><small>${e(t.review)}</small>` : ""}</li>`).join("");
     $("atOut").innerHTML = `<strong>${s.enabled ? "RUNNING" : "PAUSED"} · ${s.mode === "live" ? "REAL MONEY" : "practice (mock money)"}</strong>
       <p>${e(s.note)}</p>
       ${["live", "demo"].map(a => { const x = s.accounts[a]; return `<p><b>${a === "live" ? "Real account" : "Demo account"}${s.mode === a ? " (bot trades this one)" : ""}</b><br>Money left: ${x.balance == null ? e("not shown: " + x.why) : e(money(x.balance))}<br>Total ${a === "live" ? "real" : "demo"} trades: ${e(x.record.tested)}<br>Wins: ${e(x.record.right)}${x.record.tested ? " (" + e(x.record.rightPct) + "%)" : ""} · Losses: ${e(x.record.wrong)}${x.record.tested ? " (" + e(x.record.wrongPct) + "%)" : ""}<br>Total profit/loss: ${e(signed(x.total))}<br>Last 7 days: ${e(signed(x.week.pnl))} (${e(x.week.trades)} trades)</p>`; }).join("")}
