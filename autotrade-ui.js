@@ -29,6 +29,8 @@
     <input id="atHigh" type="range" min="1" max="100" step="1" style="width:100%">
     <label for="atLow">Cash out when it drops to: <b id="atLowV"></b></label>
     <input id="atLow" type="range" min="1" max="100" step="1" style="width:100%">
+    <button id="atWait" class="primary">Wait for better price: …</button>
+    <p><small id="atWaitNote"></small></p>
     <button id="atStart" class="primary">Start auto trading</button>
     <button id="atPause" class="primary">Pause</button>
     <div id="atTimer" class="result" style="display:none"></div>
@@ -63,7 +65,19 @@
     $("atDemo").textContent = (chosen === "demo" ? "✓ " : "") + names.demo;
     $("atLive").textContent = (chosen === "live" ? "✓ " : "") + names.live;
   }
+  // On/off button for waiting on a better price. The setting lives on the server, so it holds while the app is closed.
+  let waitOn = null;
+  function drawWait(on, high) {
+    if (typeof on !== "boolean") return;
+    waitOn = on;
+    $("atWait").textContent = `Wait for better price: ${on ? "🟢 ON" : "🔴 OFF"}`;
+    const near = Number(high) - 10;
+    $("atWaitNote").textContent = on
+      ? `If its side is at ${near}% or higher (10 under your ${high}% cash out), it waits until it gets to ${near > 60 ? "60%" : "under " + near + "%"}.`
+      : "It buys by the normal timing without waiting for a better price. It still never pays your cash-out number or more.";
+  }
   function show(s) {
+    drawWait(s.priceWait, s.exitHigh);
     $("atMode").textContent = s.mode === "live" ? "REAL MONEY" : "PRACTICE";
     const r = s.record;
     const rows = s.recent.map(t => `<li>${e(new Date(t.at).toLocaleString())}: ${e(t.direction)} · ${e(money(t.cost + t.fee))} · ${t.status === "settled" ? (t.won ? "RIGHT " : "WRONG ") + e(money(t.pnl)) + (t.exit ? " · cashed out " + e(t.exit) : "") : e(t.status === "open" ? "open" : t.status === "unconfirmed" ? "not confirmed yet" : t.status)}${t.review ? `<br><small>${e(t.review)}</small>` : ""}</li>`).join("");
@@ -121,7 +135,26 @@
   $("atLive").addEventListener("click", () => pick("live"));
   $("atEnter").addEventListener("click", enter);
   $("atPin").addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); $("atPin").blur(); enter(); } });
+  // The status box used to change only when a button was pressed, so it showed old messages. After the PIN is
+  // accepted it now reads the status again every 10 seconds (reading only: it changes nothing).
+  setInterval(async () => {
+    const pin = $("atPin").value;
+    if (!verified || !pin || document.hidden) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/autotrade/status`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin })
+      });
+      if (res.status === 401 || res.status === 429) { verified = false; return; }
+      if (res.ok) { const data = await res.json(); if (verified) show(data); }
+    } catch (_) {}
+  }, 10000);
   $("atPin").addEventListener("input", () => { verified = false; say(""); });
+  $("atWait").addEventListener("click", async () => {
+    if (!verified) { say("Type your PIN and press Enter first."); return; }
+    if (waitOn == null) return;
+    const data = await call("wait", { on: !waitOn });
+    if (data) say(`Wait for better price is now ${data.priceWait ? "ON" : "OFF"}.`);
+  });
   $("atStart").addEventListener("click", async () => {
     if (!chosen) { say("First pick Demo or Real money above."); return; }
     if (!verified) { say("Type your PIN and press Enter first."); return; }
@@ -130,7 +163,7 @@
     await call("start", { mode: chosen, perTrade: per, dailyLimit: lim, exitHigh: +$("atHigh").value, exitLow: +$("atLow").value }).then(data => {
       if (!data) return;
       const at = data.firstRoundAt ? new Date(data.firstRoundAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
-      const text = `AUTO TRADING STARTED on ${names[chosen]}.` + (at ? ` It will not trade this round. Next round begins at ${at}; it buys 2 to 3 minutes into it.` : "");
+      const text = `AUTO TRADING STARTED on ${names[chosen]}.` + (at ? ` It will not trade this round. Next round begins at ${at}; it studies for the first 2 minutes, then buys by minute 3 unless the price is too high.` : "");
       say("✅ " + text);
       alert("✅ " + text);
       pullNow();
@@ -165,16 +198,17 @@
     const R = 15 * 60e3, t = Date.now() + skew, start = Math.floor(t / R) * R, next = start + R;
     const clock = ms => { const s = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
     let line;
-    if (a.firstRoundAt && t < a.firstRoundAt) line = "Waiting for the next round. It buys 2 to 3 minutes after that round starts.";
+    if (a.firstRoundAt && t < a.firstRoundAt) line = "Waiting for the next round. It studies the first 2 minutes, then buys.";
     else if (now.trade) line = "In a trade now.";
-    else if (t - start < 2 * 60e3) line = `This round just started. Earliest buy in ${clock(start + 2 * 60e3 - t)}.`;
-    else if (t - start < 3 * 60e3) line = `ABOUT TO BUY: by ${clock(start + 3 * 60e3 - t)} from now.`;
-    else line = "No open trade this round.";
+    else if (t - start < 2 * 60e3) line = `STUDYING: no buying yet. Earliest buy in ${clock(start + 2 * 60e3 - t)}.`;
+    else if (t - start < 3 * 60e3) line = `DECIDING: buys its pick by ${clock(start + 3 * 60e3 - t)} from now, unless the price is too high.`;
+    else line = "No open trade this round. The RUNNING box says why.";
     box.innerHTML = `<strong>🟢 AUTO TRADING ON · ${a.mode === "live" ? "REAL MONEY" : "DEMO"}</strong>
       <p style="font-size:32px"><b>${clock(next - t)}</b><br><small>left in this round, then the next one starts</small></p><p>${e(line)}</p>`;
   }
   function drawNow() {
     if (!now) return;
+    if (now.auto) drawWait(now.auto.priceWait, now.auto.exitHigh);
     drawTimer();
     cashButton();
     const t = now.trade;

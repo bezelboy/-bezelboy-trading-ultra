@@ -7,8 +7,11 @@
 //                       until you change this variable again.
 //   KALSHI_DEMO_KEY_ID, KALSHI_DEMO_PRIVATE_KEY   optional: your demo.kalshi.co key, so the app can show the demo
 //                       balance too (and demo mode trades with it). KALSHI_KEY_ID is then your real account's key.
-// Timing in each round: no trade in the first 2 minutes; from 2 to 3 minutes only if the call is 70% or more;
-// from 3 minutes it trades whatever the call is. None in the last 2 minutes. Time left comes from Kalshi's own close time.
+// Timing in each round: it picks a side and keeps re-checking it until it buys, so it can switch sides before buying.
+// It NEVER buys in the first 2 minutes (study time). 2 to 3 minutes: buys if the call is 60% sure or more. From 3
+// minutes it buys its pick. If its side costs within 10 points of your high cash-out number (or more), it waits, to the
+// very end of the round if needed, until the side it picks is at 60%. Without such a wait, no new buy in the last 2
+// minutes. After a buy it stays in until a cash-out number or the end. Time left comes from Kalshi's own close time.
 // Cash out: sells when your side's Kalshi percentage (what you can sell at) reaches your high or falls to your low.
 // One trade per round: after a cash-out it waits until Kalshi's 15 minutes are up, then trades the next round.
 const crypto = require("crypto");
@@ -17,17 +20,18 @@ const path = require("path");
 
 const HOSTS = { demo: "https://external-api.demo.kalshi.co", live: "https://external-api.kalshi.com" };
 const API = "/trade-api/v2", SERIES = "KXBTC15M", ROUND_MS = 15 * 60e3;
-const SURE_PCT = 70, WAIT_MS = 2 * 60e3, MUST_MS = 3 * 60e3, LAST_MS = 2 * 60e3;
+const SURE_PCT = 60, MUST_MS = 3 * 60e3, LAST_MS = 2 * 60e3;
+const NEAR_PTS = 10, ENTER_PCT = 60, FIRST_MS = 2 * 60e3, ASK_MS = 15e3, HOLD_ASK_MS = 15e3;
 const UP_URL = process.env.UPSTASH_REDIS_REST_URL, UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN, UP_KEY = "bezelboy_autotrade";
 const FILE = path.join(__dirname, "kalshi-autotrade.json");
 
 const envMode = () => (String(process.env.KALSHI_TRADE_MODE || "").trim().toLowerCase() === "live" ? "live" : "demo");
 const blankTotals = () => ({ tested: 0, right: 0, wrong: 0, staked: 0, fees: 0, pnl: 0, cashedHigh: 0, cashedLow: 0 });
-let S = { enabled: false, mode: envMode(), chosen: null, envSeen: null, perTrade: 1, dailyLimit: 1, exitHigh: 100, exitLow: 1, note: "Not started.", trades: [], totals: { demo: blankTotals(), live: blankTotals() } };
+let S = { enabled: false, mode: envMode(), chosen: null, envSeen: null, perTrade: 1, dailyLimit: 1, exitHigh: 100, exitLow: 1, priceWait: true, note: "Not started.", trades: [], totals: { demo: blankTotals(), live: blankTotals() } };
 let loaded = false, busy = false, makeCall = null, look = () => null;
 // The account the bot trades: the one picked in the app, otherwise the Render variable.
 const mode = () => S.chosen || envMode();
-const tried = {};   // account:ticker -> { early, lastAt, attempts }
+const tried = {};   // account:ticker -> { askedAt, call, high, waited, holding, attempts }
 let chain = Promise.resolve();
 
 // ---------- storage ----------
@@ -276,12 +280,41 @@ async function review() {
 }
 
 // ---------- one trade ----------
+const buyCost = (direction, m) => {
+  const y = Number(direction === "UP" ? m.yes_ask_dollars : m.yes_bid_dollars);
+  return y > 0 && y < 1 ? +(direction === "UP" ? y : 1 - y).toFixed(4) : null;
+};
+// Is its side at a price it may buy at? Returns null to go ahead, or what it is waiting for.
+// Within 10 points of your high cash-out number (or past it) is too high: that side must come down to 60%.
+// Nothing is bought in the first 2 minutes. For the rest of a round in which it had to wait for a high price, the side
+// it picks has to be at 60% to get in, including a side it switched to.
+function priceWait(t, direction, m) {
+  const cost = buyCost(direction, m);
+  if (cost == null) return null;
+  const pctNow = +(cost * 100).toFixed(2), near = S.exitHigh - NEAR_PTS;
+  const elapsed = ROUND_MS - (Date.parse(m.close_time) - Date.now());
+  const at = `${direction} is at ${pctNow.toFixed(1)}%`;
+  t.high = t.high || {};
+  if (pctNow >= near) { t.high[direction] = true; t.waited = true; }
+  if (elapsed < FIRST_MS) return `First 2 minutes: studying, no buying. ${at}.`;
+  // Switched off in the app: no waiting for a better price. It still never pays your cash-out number or more.
+  if (S.priceWait === false) return pctNow >= S.exitHigh - 1e-9 ? `${at}, not under your ${S.exitHigh}% cash-out number, so it is not buying.` : null;
+  if (t.high[direction]) {
+    if (pctNow <= ENTER_PCT && pctNow < near) return null;
+    return `${at}, too high (your cash out is ${S.exitHigh}%). Waiting for it to come down to ${near > ENTER_PCT ? ENTER_PCT + "%" : "under " + near + "%"}.`;
+  }
+  if (t.waited && pctNow < Math.min(ENTER_PCT, near - 1)) return `${at}. Still studying, waiting for it to reach ${Math.min(ENTER_PCT, near - 1)}%.`;
+  return null;
+}
+
 async function place(call, market) {
   const t = tried[`${mode()}:${call.ticker}`];
   const up = call.direction === "UP";
   const yesPrice = Number(up ? market.yes_ask_dollars : market.yes_bid_dollars);
   const cost = +(up ? yesPrice : 1 - yesPrice).toFixed(4);
   if (!(yesPrice > 0 && yesPrice < 1)) { S.note = `No price to buy ${call.direction} right now.`; return; }
+  const wait = priceWait(t, call.direction, market);
+  if (wait) { t.holding = true; S.note = wait; return; }
   const now = sellPrice(call.direction, market);
   if (now != null && (now * 100 >= S.exitHigh - 1e-9 || now * 100 <= S.exitLow + 1e-9)) {
     S.note = `${call.direction} is at ${(now * 100).toFixed(1)}%, already past your cash-out numbers, so it did not buy.`; return;
@@ -357,23 +390,37 @@ async function tick() {
       .sort((a, b) => Date.parse(a.close_time) - Date.parse(b.close_time))[0];
     if (!m) { S.note = `No open BTC 15-minute market on Kalshi ${mode()} right now.`; return; }
     const left = Date.parse(m.close_time) - Date.now(), elapsed = ROUND_MS - left;
-    const key = `${mode()}:${m.ticker}`, t = tried[key] || (tried[key] = { attempts: 0, lastAt: 0 });
+    const key = `${mode()}:${m.ticker}`, t = tried[key] || (tried[key] = { attempts: 0, askedAt: 0 });
     const mine = S.trades.filter(x => x.mode === mode());
     if (t.hands || mine.some(x => x.ticker === m.ticker && (x.status === "open" || x.status === "unconfirmed"))) return;
     // One trade per Kalshi round: after it ends (held or cashed out) the next one waits for the next round.
     if (mine.some(x => x.ticker === m.ticker)) return;
     if (S.startedAt && Date.parse(m.close_time) - ROUND_MS < S.startedAt) { S.note = "Started. Waiting for the next round to begin."; return; }
-    if (elapsed < WAIT_MS || left < LAST_MS) return;
+    // A round that is waiting for its price stays live to the end (the last 5 seconds are too late for an order).
+    const waiting = t.waited && S.priceWait !== false;
+    const tooLate = ms => ms < (waiting ? 5e3 : LAST_MS);
+    if (tooLate(left)) { if (!/^(Order|Bought)/.test(S.note)) S.note = waiting ? "Round is ending. It never got to the price. Waiting for the next one." : "Under 2 minutes left, so no new buy. Waiting for the next round."; return; }
     const must = elapsed >= MUST_MS;
-    if (!must && t.early) return;
-    if (must && Date.now() - t.lastAt < 20e3) return;
-    if (t.attempts >= 5) return;
-    t.early = true; if (must) t.lastAt = Date.now();
-    const call = await makeCall();
-    if (Date.parse(m.close_time) - Date.now() < LAST_MS) { S.note = "Too late in this round. Waiting for the next one."; return; }
-    if (!call || call.ticker !== m.ticker) { if (!must) t.early = false; S.note = "Waiting for the bot's call on this round."; return; }
-    if (!must && !(call.chancePct >= SURE_PCT)) { S.note = `Call is ${call.direction} ${call.chancePct}%: not sure yet, waiting for minute 3.`; return; }
-    await place(call, m);
+    if (t.attempts >= (waiting ? 20 : 5)) return;
+    // While waiting on a price it watches it every 3 seconds and re-checks its pick every 15, so it can switch sides.
+    let released = false;
+    const stillHigh = t.holding && t.call && priceWait(t, t.call.direction, m);
+    if (stillHigh) { S.note = stillHigh; if (Date.now() - t.askedAt < HOLD_ASK_MS) return; }
+    else if (t.holding) { t.holding = false; released = true; }   // the price is right now: go
+    else if (Date.now() - t.askedAt < ASK_MS) return;
+    // When the price it was waiting for arrives, a pick under 20 seconds old is used at once, so the price is not missed.
+    const recent = released && t.call && Date.now() - t.askedAt < 20e3;
+    if (!recent) t.askedAt = Date.now();
+    const call = recent ? t.call : await makeCall();
+    if (tooLate(Date.parse(m.close_time) - Date.now())) { S.note = "Too late in this round. Waiting for the next one."; return; }
+    if (!call || call.ticker !== m.ticker) { t.holding = false; S.note = "Waiting for the bot's call on this round."; return; }
+    t.call = call;
+    if (elapsed >= FIRST_MS && !must && !(call.chancePct >= SURE_PCT)) { t.holding = false; S.note = `Call is ${call.direction} ${call.chancePct}%: not sure yet, trying again until minute 3.`; return; }
+    t.holding = false;
+    // The bot can take several seconds to make its call, so read the price again right before buying.
+    const fresh = (await kalshi("GET", `/markets/${m.ticker}`)).market;
+    if (!fresh) { S.note = "Could not read the price again, so nothing was bought. Trying again."; return; }
+    await place(call, { ...m, ...fresh });
   } catch (e) { S.note = e.message || "Auto-trade error."; }
   finally { busy = false; }
 }
@@ -441,7 +488,7 @@ async function status() {
   const T = S.totals[mode()], mine = S.trades.filter(t => t.mode === mode());
   return {
     firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null,
-    accounts: money, mode: mode(), enabled: S.enabled, perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
+    accounts: money, mode: mode(), enabled: S.enabled, priceWait: S.priceWait !== false, perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
     today: today(), record: { ...T, rightPct: T.tested ? +(100 * T.right / T.tested).toFixed(1) : null, wrongPct: T.tested ? +(100 * T.wrong / T.tested).toFixed(1) : null },
     waiting: mine.filter(t => t.status === "open" || t.status === "unconfirmed").length,
     recent: mine.slice(-10).reverse()
@@ -465,7 +512,7 @@ const publicMarket = (acct, ticker) => shared(`${acct}:${ticker}`, async () => {
 });
 const btcNow = () => shared("btc", () => require("./crypto-feeds").getCompositePrice({ symbol: "BTC/USD" }), 1900);
 const asPct = v => (Number(v) > 0 && Number(v) < 1 ? +(100 * Number(v)).toFixed(1) : null);
-const autoState = () => ({ on: S.enabled, mode: mode(), firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null });
+const autoState = () => ({ priceWait: S.priceWait !== false, exitHigh: S.exitHigh, on: S.enabled, mode: mode(), firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null });
 async function liveView() {
   const open = S.trades.filter(t => (t.status === "open" || t.status === "unconfirmed") && Date.parse(t.closeTime) > Date.now());
   const t = open.filter(x => x.mode === mode()).pop() || open.pop();
@@ -572,6 +619,13 @@ function register(app, opts) {
       res.json({ ...(await status()), cashed: { filled, of: n, pnl: t.status === "settled" ? t.pnl : null } });
     } catch (e) { res.status(502).json({ error: e.message || "Cash out failed." }); }
     finally { busy = false; }
+  });
+  // The "wait for a better price" button. Changes only that: nothing is started, paused or sold.
+  app.post("/api/autotrade/wait", async (req, res) => {
+    if (!pinOk(req, res) || !(await ready(res))) return;
+    if (typeof req.body.on !== "boolean") return res.status(400).json({ error: "Pick on or off." });
+    S.priceWait = req.body.on; await save();
+    res.json(await status());
   });
   app.post("/api/autotrade/pause", async (req, res) => {
     if (!pinOk(req, res) || !(await ready(res))) return;

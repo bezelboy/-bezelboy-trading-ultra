@@ -220,13 +220,15 @@ function report() {
   const hourAgo = Date.now() - 3600e3;
   const lastHour = all.filter(r => Date.parse(r.closeTime) >= hourAgo && Date.parse(r.closeTime) <= Date.now());
   const last45 = all.filter(r => Date.parse(r.closeTime) >= Date.now() - 45 * 60e3 && Date.parse(r.closeTime) <= Date.now());
-  const current = live && rounds[live.ticker] ? rounds[live.ticker] : null;
+  // A reading Kalshi has not refreshed for 30 seconds is left out, never shown or used as current.
+  const fresh = live && Date.now() - Date.parse(live.readAt) < 30e3 ? live : null;
+  const current = fresh && rounds[fresh.ticker] ? rounds[fresh.ticker] : null;
   return {
     market: "Kalshi BTC 15 min (" + SERIES + ")",
     priceMeaning: "Buy price of each side: Up = what pressing Up costs, Down = what pressing Down costs.",
     countMeaning: "Counts each time a side went past 30% or 40% (below 30% or above 40%) and came back anywhere into 30-40%.",
     flipMeaning: "A side flipped when it came back into 30-40% during the round and still won (settled at 100%).",
-    live: live && current ? { ...live, upTimesDroppedTo30to40SoFar: current.up.dips, downTimesDroppedTo30to40SoFar: current.down.dips } : live,
+    live: fresh && current ? { ...fresh, upTimesDroppedTo30to40SoFar: current.up.dips, downTimesDroppedTo30to40SoFar: current.down.dips } : fresh,
     last45Min: { stats: flipStats(last45) },
     lastHour: { stats: flipStats(lastHour), rounds: lastHour.map(roundView) },
     allKept: { stats: flipStats(all), rounds: all.slice(0, 50).map(roundView) }

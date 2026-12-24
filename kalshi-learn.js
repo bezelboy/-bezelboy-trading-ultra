@@ -485,11 +485,14 @@ function allInRecord(auto) {
 
 // ---------- recording ----------
 // Called right after a BTC/USD prediction. Never throws into the prediction.
-function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy, tc, kalshiCall, allIn, allInLayers, auto }) {
+function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy, tc, kalshiCall, allIn, allInLayers, auto, trader }) {
   try {
     const L = kalshi && kalshi.live;
     if (!L || !L.ticker) return null;
-    const dup = S.records.find(x => x.ticker === L.ticker && x.interval === interval && !!x.auto === !!auto && now - x.askedAt < 60e3);
+    // The auto trader re-checks its pick many times a round: that is ONE record per round, holding its latest pick,
+    // so a round is never learned from over and over.
+    const old = trader ? S.records.findIndex(x => x.trader && x.ticker === L.ticker && !x.winner) : -1;
+    const dup = trader ? null : S.records.find(x => !x.trader && x.ticker === L.ticker && x.interval === interval && !!x.auto === !!auto && now - x.askedAt < 60e3);
     const rec = dup || {
       id: now, askedAt: now, interval, direction, auto: !!auto,
       ticker: L.ticker, closeTime: L.closeTime, kalshiTarget: L.target,
@@ -516,8 +519,9 @@ function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy
     if (!dup) {
       rec.learnedLeanUpPct = r1(leanUp(features(rec)) * 100);   // histZ is already on rec (set below via allInLayers)
       rec.learnedFromAtTheTime = S.totals.resolved;
-      S.records.push(rec);
-      save(S.records.length - 1);
+      if (trader) rec.trader = true;
+      if (old >= 0) { S.records[old] = rec; save(old); }
+      else { S.records.push(rec); save(S.records.length - 1); }
     }
     return rec;
   } catch (_) { return null; }

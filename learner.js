@@ -907,7 +907,7 @@ async function analyzerReadings(deps, symbol) {
   return Promise.race([all, new Promise(res => setTimeout(() => res(null), 5000))]);
 }
 
-async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol, auto) {
+async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol, auto, trader) {
   const fallback = { direction, confidencePct: +(r.confidence * 100).toFixed(1), decidedBy: "model" };
   if (!kalshi || !kalshi.live) return fallback;
   kalshi.mainInput = r.kalshiInput || null;
@@ -936,7 +936,7 @@ async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol,
     const d = kl.decide({ r, interval, direction, now, kalshi, tc, brain });
     kalshi.call = d.kalshiCall || null;
     kalshi.allIn = d.allIn || null;   // all-in verdict vs Kalshi's target (see kalshi-learn.js); changes no other call
-    const rec = kl.record({ r, interval, direction, now, kalshi, finalDirection: d.direction, decidedBy: d.decidedBy, tc, kalshiCall: d.kalshiCall, allIn: d.allIn, allInLayers: d.allInLayers, auto });
+    const rec = kl.record({ r, interval, direction, now, kalshi, finalDirection: d.direction, decidedBy: d.decidedBy, tc, kalshiCall: d.kalshiCall, allIn: d.allIn, allInLayers: d.allInLayers, auto, trader });
     kalshi.learning = await Promise.race([kl.forPrediction(rec, d), new Promise(res => setTimeout(() => res(undefined), 4000))]);
     return d;
   } catch (_) { return fallback; }
@@ -1043,7 +1043,7 @@ function registerLearner(app, deps) {
     const r = await predictLive(deps, "BTC/USD", "15min", { auto: true });
     if (r.stale) return null;
     const kalshi = await kalshiFor("BTC/USD");
-    await kalshiLearnFor(kalshi, r, "15min", r.up ? "UP" : "DOWN", Date.now(), deps, "BTC/USD", true);
+    await kalshiLearnFor(kalshi, r, "15min", r.up ? "UP" : "DOWN", Date.now(), deps, "BTC/USD", true, true);
     const c = kalshi && kalshi.call;
     return c && kalshi.live ? { ticker: kalshi.live.ticker, direction: c.direction, chancePct: c.chancePct } : null;
   } });
