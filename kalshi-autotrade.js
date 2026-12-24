@@ -351,7 +351,10 @@ async function tick() {
     await review();
     if (!S.enabled) return;
     const list = await kalshi("GET", `/markets?series_ticker=${SERIES}&status=open&limit=5`);
-    const m = (list.markets || []).sort((a, b) => a.close_time.localeCompare(b.close_time))[0];
+    // Only a round that is running right now. Kalshi demo still lists an old closed round, which must be skipped.
+    const at = Date.now();
+    const m = (list.markets || []).filter(x => Date.parse(x.close_time) > at && Date.parse(x.close_time) - ROUND_MS <= at + 5000)
+      .sort((a, b) => Date.parse(a.close_time) - Date.parse(b.close_time))[0];
     if (!m) { S.note = `No open BTC 15-minute market on Kalshi ${mode()} right now.`; return; }
     const left = Date.parse(m.close_time) - Date.now(), elapsed = ROUND_MS - left;
     const key = `${mode()}:${m.ticker}`, t = tried[key] || (tried[key] = { attempts: 0, lastAt: 0 });
