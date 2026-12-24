@@ -280,14 +280,50 @@ async function watchExits() {
 }
 
 // ---------- settle ----------
+const UNLISTED_MS = 10 * 60e3;
+// What Kalshi says an unconfirmed order really bought, from its fills or else its settlement record. Makes the trade a
+// normal one and returns true. A read that fails throws, so nothing is ever written off on a failed read.
+async function bought(t) {
+  const up = t.direction === "UP", f = await kalshi("GET", `/portfolio/fills?ticker=${t.ticker}&limit=100`, null, t.mode);
+  let n = 0, spent = 0;
+  for (const x of f.fills || []) {
+    if (t.orderId && x.order_id !== t.orderId) continue;
+    const c = Number(x.count_fp ?? x.count ?? 0), yes = Number(x.yes_price_dollars);
+    if (c > 0) { n += c; spent += c * (yes > 0 && yes < 1 ? (up ? yes : 1 - yes) : t.costPer); }
+  }
+  if (!(n > 0)) {
+    const r = await kalshi("GET", `/portfolio/settlements?ticker=${t.ticker}&limit=100`, null, t.mode);
+    for (const x of (r.settlements || []).filter(x => x.ticker === t.ticker)) {
+      const c = Number((up ? x.yes_count_fp ?? x.yes_count : x.no_count_fp ?? x.no_count) ?? 0);
+      const cost = Number(up ? x.yes_total_cost_dollars : x.no_total_cost_dollars);
+      if (c > 0) { n += c; spent += cost > 0 && cost < c ? cost : c * t.costPer; }
+    }
+  }
+  if (!(n > 0)) return false;
+  t.count = Math.min(n, t.count); t.costPer = +(spent / n).toFixed(4);
+  t.cost = cents(t.count * t.costPer); t.fee = feeFor(t.count, t.costPer); t.status = "open";
+  return true;
+}
+// An unconfirmed order that was written off as "not filled" by the older check: asked about once more, and put back
+// on the scoreboard if Kalshi shows it did buy.
+async function recheck() {
+  for (const t of S.trades.filter(x => x.status === "not filled" && !x.orderId && !x.looked && Date.now() - Date.parse(x.closeTime) < 48 * 3600e3 && creds(x.mode).id)) {
+    try {
+      const count = t.count;
+      if (await bought(t)) { S.note = `Found a trade Kalshi had not confirmed: ${t.count} ${t.direction}. It is being added to your scoreboard.`; }
+      else t.count = count;
+      t.looked = true; save();
+    } catch (_) {}
+  }
+}
 async function settle() {
+  await recheck();
   for (const t of S.trades.filter(x => (x.status === "open" || x.status === "unconfirmed") && Date.parse(x.closeTime) < Date.now() && creds(x.mode).id)) {
     try {
-      if (t.status === "unconfirmed") {
-        const f = await kalshi("GET", `/portfolio/fills?ticker=${t.ticker}&limit=100`, null, t.mode);
-        const n = (f.fills || []).filter(x => !t.orderId || x.order_id === t.orderId).reduce((a, x) => a + Number(x.count_fp ?? x.count ?? 0), 0);
-        if (!(n > 0)) { t.status = "not filled"; t.cost = 0; t.fee = 0; save(); continue; }
-        t.fee = feeFor(n, t.costPer); t.count = n; t.cost = cents(n * t.costPer); t.status = "open";
+      if (t.status === "unconfirmed" && !(await bought(t))) {
+        // Nothing listed yet. Kalshi can be slow to list it, so it is only written off 10 minutes after the round.
+        if (Date.now() - Date.parse(t.closeTime) > UNLISTED_MS) { t.status = "not filled"; t.cost = 0; t.fee = 0; t.looked = true; save(); }
+        continue;
       }
       const j = await kalshi("GET", `/markets/${t.ticker}`, null, t.mode);
       const res = j.market && j.market.result;
