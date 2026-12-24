@@ -308,6 +308,10 @@ function features(rec) {
     upFlipRate1h: flipFeat(rec.flipHist, "up60"), downFlipRate1h: flipFeat(rec.flipHist, "down60")
   };
   // What changed while it was watching before the call (0 weight until learned)
+  // The bot's expected price and reversal price, measured against Kalshi's target (0 weight until learned)
+  f.expectedPriceVsTarget = vsTarget(rec.expPrice, rec.kalshiTarget);
+  f.reversalPriceVsTarget = vsTarget(rec.revLevel, rec.kalshiTarget);
+  f.reversalPriceTurnRisk = Number.isFinite(rec.revTurn) ? -bot * rec.revTurn : 0;
   f.watchedDrift = Number.isFinite(rec.studyDrift) ? rec.studyDrift : 0;
   f.watchedVolatilityShift = Number.isFinite(rec.studyVolatilityShift) ? bot * rec.studyVolatilityShift : 0;
   f.watchedVolumeShift = Number.isFinite(rec.studyVolumeShift) ? bot * rec.studyVolumeShift : 0;
@@ -318,6 +322,8 @@ function features(rec) {
   for (const [tf, a] of Object.entries(rec.analyzers || {})) if (a && a.vote) f["analyzer " + tf] = a.vote;
   return f;
 }
+// -1..1: how far a price sits above (+) or below (-) the target; 1 means 0.2% of the price or more.
+const vsTarget = (p, target) => (p > 0 && Number(target) > 0 ? clamp((p - target) / (target * 0.002), -1, 1) : 0);
 function leanUp(f) {
   let z = 0;
   for (const [k, v] of Object.entries(f)) z += (S.weights[k] || 0) * v;
@@ -326,8 +332,12 @@ function leanUp(f) {
 
 // Inputs from the rest of the bot (its learned memory, higher timeframe, market state) for the all-in verdict.
 function extraInputs(r) {
-  const ms = r.marketState || {}, mv = ms.movement || {};
+  const ms = r.marketState || {}, mv = ms.movement || {}, rp = r.rp && r.rp.available ? r.rp : {};
+  const end = rp.expectedEnd && rp.expectedEnd.available ? rp.expectedEnd : null, lv = rp.mostLikelyReversalPrice || null;
   return {
+    expPrice: end ? end.expectedPrice : null,
+    revLevel: lv ? lv.price : null,
+    revTurn: lv && Number.isFinite(lv.chanceItReachesThisPct) && Number.isFinite(lv.chanceItTurnsHerePct) ? +(lv.chanceItReachesThisPct * lv.chanceItTurnsHerePct / 10000).toFixed(4) : null,
     memoryAdj: r.learnedDir && Number.isFinite(r.learnedDir.adj) ? r.learnedDir.adj : null,
     htfBias: Number.isFinite(r.htfBias) ? r.htfBias : null,
     liveMove: mv.direction === "rising" ? 1 : mv.direction === "falling" ? -1 : 0,
@@ -610,7 +620,7 @@ function decide({ r, interval, direction, now, kalshi, tc, brain }) {
     const L = kalshi && kalshi.live;
     if (!L || !L.ticker) return none;
     const probe = {
-      direction, pUp: r.p, upPct: L.upPct, minutesLeft: L.closeTime ? (Date.parse(L.closeTime) - now) / 60e3 : null,
+      direction, pUp: r.p, upPct: L.upPct, kalshiTarget: L.target, minutesLeft: L.closeTime ? (Date.parse(L.closeTime) - now) / 60e3 : null,
       upDipsSoFar: L.upTimesDroppedTo30to40SoFar || 0, downDipsSoFar: L.downTimesDroppedTo30to40SoFar || 0,
       reversalPct: r.rev && r.rev.info ? r.rev.info.chancePct : null,
       strategies: (r.strategies || []).map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 })),
@@ -707,6 +717,11 @@ function explain(rec) {
     const ln = `All-in verdict said ${rec.allInDirection} (${rec.allInUpPct}% Up)`;
     (rec.allInDirection === w ? advantages : mistakes).push(ln + (rec.allInDirection === w ? " - right" : " - wrong"));
   }
+  if (rec.expPrice > 0 && rec.kalshiTarget != null) {
+    const side = rec.expPrice >= rec.kalshiTarget ? "UP" : "DOWN";
+    (side === w ? advantages : mistakes).push(`Expected price ${money(rec.expPrice)} was on the ${side} side of the target - ${side === w ? "right" : "wrong"}`);
+  }
+  if (rec.revLevel > 0) (won ? advantages : mistakes).push(`Most likely reversal price before the call: ${money(rec.revLevel)}`);
   if (rec.flipHist) {
     const f = rec.flipHist, show = v => (v == null ? "none yet" : v + "%");
     const note = `Flip rates before the call (came back into 30-40% and still won): last 45 min Up ${show(f.up45)}, Down ${show(f.down45)}; last hour Up ${show(f.up60)}, Down ${show(f.down60)}`;
@@ -739,6 +754,10 @@ function learnOne(rec) {
     if (!s.vote) continue;
     const st = S.signals[s.name] || (S.signals[s.name] = { pointedRight: 0, pointedWrong: 0 });
     if (s.vote === wv) st.pointedRight++; else st.pointedWrong++;
+  }
+  if (rec.expPrice > 0 && rec.kalshiTarget != null) {
+    const st = S.signals["Expected price (side of target)"] || (S.signals["Expected price (side of target)"] = { pointedRight: 0, pointedWrong: 0 });
+    if ((rec.expPrice >= rec.kalshiTarget) === (y === 1)) st.pointedRight++; else st.pointedWrong++;
   }
   if (rec.upPct != null && rec.upPct !== 50) {
     const st = S.signals["Kalshi favorite"] || (S.signals["Kalshi favorite"] = { pointedRight: 0, pointedWrong: 0 });
@@ -939,7 +958,7 @@ function report(limit = 10) {
     recent: S.records.slice(-limit).reverse().map(x => ({
       askedAt: new Date(x.askedAt).toISOString(), ticker: x.ticker, interval: x.interval,
       direction: x.kalshiCallDirection || x.finalDirection || x.direction, modelDirection: x.direction,
-      auto: !!x.auto, lab: !!x.lab, kalshiCallBy: x.kalshiCallBy || null, allInDirection: x.allInDirection || null, allInOutcome: x.allInOutcome || null,
+      auto: !!x.auto, lab: !!x.lab, expectedPrice: x.expPrice ?? null, reversalPrice: x.revLevel ?? null, kalshiCallBy: x.kalshiCallBy || null, allInDirection: x.allInDirection || null, allInOutcome: x.allInOutcome || null,
       allInUpPct: x.allInUpPct ?? null, minutesLeftWhenCalled: x.minutesLeftExact ?? x.minutesLeft ?? null, target: x.kalshiTarget, targetUpPct: x.targetUpPct ?? null, targetOutcome: x.targetOutcome || null, decidedBy: x.decidedBy || "model", modelOutcome: x.modelOutcome || null,
       upPct: x.upPct, downPct: x.downPct, btcPrice: x.btcPrice, winner: x.winner, outcome: x.outcome, why: x.why
     })),

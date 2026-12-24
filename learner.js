@@ -685,6 +685,9 @@ function liveSnapshot(closed, htf, interval, cached) {
 const clampP = p => Math.min(1 - 1e-6, Math.max(1e-6, p));
 const stripInternal = o => (o && typeof o === "object" ? Object.fromEntries(Object.entries(o).filter(([k]) => k[0] !== "_")) : o);
 
+// The value of a promise, or null if it takes longer than ms.
+const within = (ms, p) => new Promise(res => { const t = setTimeout(() => res(null), ms); Promise.resolve(p).then(v => { clearTimeout(t); res(v); }, () => { clearTimeout(t); res(null); }); });
+
 async function predictLive(deps, symbol, interval, opts = {}) {
   const mk = await loadMarket(deps, symbol, interval);
   if (mk.stale) return { stale: true, dataTimestamp: new Date(mk.last.t).toISOString() };
@@ -694,7 +697,7 @@ async function predictLive(deps, symbol, interval, opts = {}) {
   // Event filter, order flow, funding / open interest / liquidations: read fresh, in parallel. Never throws.
   const exPromise = upgrades.fetchExtras(symbol, IV_MS[interval], mk.now);
   // Candles with real traded volume (crypto and stocks) for the reversal levels; the same source the market-state button uses. Never throws.
-  const volPromise = flags.on("REVERSALPRICE") && !opts.auto ? msapi.loadCandles(deps, symbol, interval, Date.now()).then(v => (v && v.volumeFeed ? v.all : null)).catch(() => null) : Promise.resolve(null);
+  const volPromise = flags.on("REVERSALPRICE") ? within(4000, msapi.loadCandles(deps, symbol, interval, Date.now()).then(v => (v && v.volumeFeed ? v.all : null)).catch(() => null)) : Promise.resolve(null);
   const cached = modelFor(symbol, interval, mk);
   const snap = liveSnapshot(mk.closed, mk.htf, interval, cached);
 
@@ -769,7 +772,7 @@ async function predictLive(deps, symbol, interval, opts = {}) {
   }, memory.reversalParams()), ex, up);
   // Where this market most likely turns back: from the same fresh candles, after the direction is decided. Never throws.
   let rp = null;
-  if (flags.on("REVERSALPRICE") && !opts.auto) {
+  if (flags.on("REVERSALPRICE")) {     // automatic and auto-trade picks too, not only your taps
     const lrn = revprice.learnFrom(log, symbol, interval);
     const volCandles = await volPromise;
     try { rp = revprice.compute({ candles: mk.closed, price, up, symbol, htf: mk.htf, htfName: HTF[interval], learn: lrn, volCandles }); } catch (e) { rp = { available: false, reason: "Could not be worked out: " + e.message }; }
@@ -777,14 +780,14 @@ async function predictLive(deps, symbol, interval, opts = {}) {
       // Order book at the candidate levels (crypto), exact counts on the market's candles, expected end price. Never throws.
       try {
         if (rp.candidates && rp.candidates.length) {
-          const d = await orderflow.depthAt(symbol, rp.candidates.slice(0, 4).map(c => ({ price: c.price, type: c.type })), price);
-          revprice.rerank(rp, d);
+          const d = await within(3000, orderflow.depthAt(symbol, rp.candidates.slice(0, 4).map(c => ({ price: c.price, type: c.type })), price));
+          if (d) revprice.rerank(rp, d);
         }
       } catch (_) {}
       let c1 = null;
-      try { c1 = await deps.getCandles(symbol, "1min", 1500, 30e3); } catch (_) {}
+      if (!opts.auto) try { c1 = await deps.getCandles(symbol, "1min", 1500, 30e3); } catch (_) {}
       rp.hits = revprice.reversalHitsFor(log, symbol, interval);
-      try { rp.recentMarket = revprice.recent({ tf: mk.closed, c1, rp }); } catch (_) { rp.recentMarket = { available: false, reason: "Could not be counted right now." }; }
+      if (!opts.auto) try { rp.recentMarket = revprice.recent({ tf: mk.closed, c1, rp }); } catch (_) { rp.recentMarket = { available: false, reason: "Could not be counted right now." }; }
       try {
         rp.expectedEnd = revprice.endPrice({ candles: mk.closed, price, up, conf: confidence, scale: lrn.moveScale });
         rp.expectedEnd.scoreboardCheck = revprice.verdictFor(log, symbol, interval);
@@ -904,8 +907,8 @@ async function analyzerReadings(deps, symbol) {
       return [tf, { direction: res.direction, vote: res.direction === "BUY" ? 1 : res.direction === "SELL" ? -1 : 0 }];
     } catch (_) { return [tf, null]; }
   };
-  const all = Promise.all(["1min", "5min", "15min", "30min", "1h"].map(one)).then(Object.fromEntries);
-  return Promise.race([all, new Promise(res => setTimeout(() => res(null), 5000))]);
+  const got = await Promise.all(["1min", "5min", "15min", "30min", "1h"].map(async tf => (await within(5000, one(tf))) || [tf, null]));
+  return Object.fromEntries(got);
 }
 
 async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol, auto, trader, lab) {
