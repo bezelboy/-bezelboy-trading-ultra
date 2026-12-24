@@ -29,7 +29,7 @@ const FILE = path.join(__dirname, "kalshi-autotrade.json");
 
 const envMode = () => (String(process.env.KALSHI_TRADE_MODE || "").trim().toLowerCase() === "live" ? "live" : "demo");
 const blankTotals = () => ({ tested: 0, right: 0, wrong: 0, staked: 0, fees: 0, pnl: 0, cashedHigh: 0, cashedLow: 0 });
-let S = { enabled: false, mode: envMode(), chosen: null, envSeen: null, perTrade: 1, dailyLimit: 1, exitHigh: 100, exitLow: 1, priceWait: true, buyInOn: false, buyInPct: 45, note: "Not started.", trades: [], totals: { demo: blankTotals(), live: blankTotals() } };
+let S = { enabled: false, mode: envMode(), chosen: null, envSeen: null, perTrade: 1, dailyLimit: 1, exitHigh: 100, exitLow: 1, priceWait: true, buyInOn: false, minOn: false, minPct: 70, checkOn: false, buyInPct: 45, note: "Not started.", trades: [], totals: { demo: blankTotals(), live: blankTotals() } };
 let loaded = false, busy = false, makeCall = null, look = () => null;
 // The account the bot trades: the one picked in the app, otherwise the Render variable.
 const mode = () => S.chosen || envMode();
@@ -271,17 +271,31 @@ async function settle() {
 }
 
 // ---------- review ----------
+const scoreTried = {};
+// Cash-out scorecard: what the trades really made against what holding every one to the end would have made.
+function scorecard(mine) {
+  const done = mine.filter(t => t.status === "settled" && t.heldPnl != null);
+  const sum = (list, k) => cents(list.reduce((a, t) => a + t[k], 0));
+  const early = done.filter(t => t.exit);
+  return { trades: done.length, actual: sum(done, "pnl"), held: sum(done, "heldPnl"),
+    cashedOut: early.length, cashOutHelped: early.filter(t => t.pnl > t.heldPnl).length, cashOutCost: early.filter(t => t.pnl < t.heldPnl).length };
+}
 // After a traded round ends: what happened and what changed, from real readings. For a trade that was cashed out
 // early it also works out what holding to the end would have made.
 async function review() {
-  for (const t of S.trades.filter(x => x.status === "settled" && !x.review && Date.parse(x.closeTime) < Date.now() && creds(x.mode).id)) {
+  for (const t of S.trades.filter(x => x.status === "settled" && (!x.review || x.heldPnl == null) && Date.parse(x.closeTime) < Date.now() && creds(x.mode).id)) {
+    // A result Kalshi has not posted (or no longer has) is asked for once a minute, not every few seconds.
+    if (Date.now() - (scoreTried[t.id] || 0) < 60e3) continue;
     try {
       let result = t.result;
       if (!result) {
         const j = await kalshi("GET", `/markets/${t.ticker}`, null, t.mode), res = j.market && j.market.result;
-        if (res !== "yes" && res !== "no") continue;
+        if (res !== "yes" && res !== "no") { scoreTried[t.id] = Date.now(); continue; }
         result = res === "yes" ? "UP" : "DOWN";
       }
+      // Cash-out scorecard: what this trade would have made if it had been held to the end.
+      t.heldPnl = cents((result === t.direction ? t.count : 0) - t.cost - t.fee);
+      if (t.review) { save(); continue; }   // an older trade being added to the scorecard: its review stays as it was
       const a = t.seen, z = look(Date.parse(t.closeTime));
       const moved = (name, from, to, unit) => (Number.isFinite(from) && Number.isFinite(to) ? `${name} went ${from}${unit} to ${to}${unit}. ` : "");
       let text = `Round ended ${result}, you were ${t.direction}. `;
@@ -296,7 +310,7 @@ async function review() {
       }
       t.review = text.trim();
       save();
-    } catch (_) {}
+    } catch (_) { scoreTried[t.id] = Date.now(); }
   }
 }
 
@@ -335,18 +349,34 @@ function priceWait(t, direction, m) {
   return null;
 }
 
+// Two optional skip rules, both off until switched on in the app. Returns why it will not buy, or null to go ahead.
+//   minimum sure level: the pick must be at least that sure.
+//   price check: the pick's chance must beat what that side costs on Kalshi plus Kalshi's fee.
+function skipRule(call, cost) {
+  if (S.minOn === true && !(call.chancePct >= S.minPct)) return `${call.direction} is ${call.chancePct}% sure, under your ${S.minPct}% minimum`;
+  if (S.checkOn === true) {
+    const need = +(100 * cost + 7 * cost * (1 - cost)).toFixed(1);       // price plus fee, in cents per contract
+    if (!(call.chancePct > need)) return `Price check: ${call.direction} is ${call.chancePct}% sure but costs ${need}¢ with the fee`;
+  }
+  return null;
+}
+
 async function place(call, market) {
   const t = tried[`${mode()}:${call.ticker}`];
   const up = call.direction === "UP";
   const yesPrice = Number(up ? market.yes_ask_dollars : market.yes_bid_dollars);
   const cost = +(up ? yesPrice : 1 - yesPrice).toFixed(4);
   if (!(yesPrice > 0 && yesPrice < 1)) { S.note = `No price to buy ${call.direction} right now.`; return; }
+  t.skip = null;
   const wait = priceWait(t, call.direction, market);
   if (wait) { t.holding = true; S.note = wait; return; }
   const now = sellPrice(call.direction, market);
   if (now != null && (now * 100 >= S.exitHigh - 1e-9 || now * 100 <= S.exitLow + 1e-9)) {
     S.note = `${call.direction} is at ${(now * 100).toFixed(1)}%, already past your cash-out numbers, so it did not buy.`; return;
   }
+  const skip = skipRule(call, cost);
+  t.skip = skip;
+  if (skip) { S.note = `${skip}, so it is not buying. Still watching.`; return; }
   const count = sizeFor(S.perTrade, cost);
   if (count < 1) { S.note = `$${S.perTrade} is not enough for one ${call.direction} contract at ${(cost * 100).toFixed(1)}¢.`; return; }
   const total = count * cost + feeFor(count, cost), d = today();
@@ -432,7 +462,7 @@ async function tick() {
     // A round that is waiting for its price stays live to the end (the last 5 seconds are too late for an order).
     const waiting = t.waited && S.priceWait !== false;
     const tooLate = ms => ms < (waiting ? 5e3 : LAST_MS);
-    if (tooLate(left)) { if (!/^(Order|Bought)/.test(S.note)) S.note = waiting ? "Round is ending. It never got to the price. Waiting for the next one." : "Under 2 minutes left, so no new buy. Waiting for the next round."; return; }
+    if (tooLate(left)) { if (!/^(Order|Bought)/.test(S.note)) S.note = t.skip && (S.minOn || S.checkOn) ? `Skipped this round. ${t.skip}. Waiting for the next one.` : waiting ? "Round is ending. It never got to the price. Waiting for the next one." : "Under 2 minutes left, so no new buy. Waiting for the next round."; return; }
     const must = elapsed >= MUST_MS;
     if (t.attempts >= (waiting ? 20 : 5)) return;
     // While waiting on a price it watches it every 3 seconds and re-checks its pick every 15, so it can switch sides.
@@ -528,7 +558,7 @@ async function status() {
   const T = S.totals[mode()], mine = S.trades.filter(t => t.mode === mode());
   return {
     firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null,
-    accounts: money, mode: mode(), enabled: S.enabled, priceWait: S.priceWait !== false, buyInOn: S.buyInOn === true, buyInPct: S.buyInPct, perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
+    accounts: money, mode: mode(), enabled: S.enabled, priceWait: S.priceWait !== false, buyInOn: S.buyInOn === true, buyInPct: S.buyInPct, minOn: S.minOn === true, minPct: S.minPct, checkOn: S.checkOn === true, scorecard: scorecard(mine), perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
     today: today(), record: { ...T, rightPct: T.tested ? +(100 * T.right / T.tested).toFixed(1) : null, wrongPct: T.tested ? +(100 * T.wrong / T.tested).toFixed(1) : null },
     waiting: mine.filter(t => t.status === "open" || t.status === "unconfirmed").length,
     recent: mine.slice(-10).reverse()
@@ -553,7 +583,7 @@ const publicMarket = (acct, ticker) => shared(`${acct}:${ticker}`, async () => {
 const btcNow = () => shared("btc", () => require("./crypto-feeds").getCompositePrice({ symbol: "BTC/USD" }), 1900);
 const asPct = v => (Number(v) > 0 && Number(v) < 1 ? +(100 * Number(v)).toFixed(1) : null);
 let studied = () => null;
-const autoState = () => ({ study: studied(), buyInOn: S.buyInOn === true, buyInPct: S.buyInPct, priceWait: S.priceWait !== false, exitHigh: S.exitHigh, exitLow: S.exitLow, on: S.enabled, mode: mode(), firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null });
+const autoState = () => ({ study: studied(), buyInOn: S.buyInOn === true, buyInPct: S.buyInPct, minOn: S.minOn === true, minPct: S.minPct, checkOn: S.checkOn === true, priceWait: S.priceWait !== false, exitHigh: S.exitHigh, exitLow: S.exitLow, on: S.enabled, mode: mode(), firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null });
 async function liveView() {
   const open = S.trades.filter(t => (t.status === "open" || t.status === "unconfirmed") && Date.parse(t.closeTime) > Date.now());
   const t = open.filter(x => x.mode === mode()).pop() || open.pop();
@@ -688,6 +718,18 @@ function register(app, opts) {
     const pct = Number(req.body.pct);
     if (typeof req.body.on !== "boolean" || !(pct >= 1 && pct <= 99)) return res.status(400).json({ error: "Pick on or off, and a buy-in price from 1% to 99%." });
     S.buyInOn = req.body.on; S.buyInPct = pct; await save();
+    res.json(await status());
+  });
+  app.post("/api/autotrade/filters", async (req, res) => {
+    if (!pinOk(req, res) || !(await ready(res))) return;
+    const { minOn, minPct, checkOn } = req.body;
+    if ([minOn, checkOn].some(v => v !== undefined && typeof v !== "boolean")) return res.status(400).json({ error: "That switch must be on or off." });
+    if (minPct !== undefined && !(Number(minPct) >= 50 && Number(minPct) <= 99)) return res.status(400).json({ error: "The minimum sure level must be 50% to 99%." });
+    if (minOn !== undefined) S.minOn = minOn;
+    if (minPct !== undefined) S.minPct = Number(minPct);
+    if (checkOn !== undefined) S.checkOn = checkOn;
+    for (const t of Object.values(tried)) delete t.skip;
+    await save();
     res.json(await status());
   });
   app.post("/api/autotrade/pause", async (req, res) => {

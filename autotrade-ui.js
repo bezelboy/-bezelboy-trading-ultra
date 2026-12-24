@@ -38,6 +38,13 @@
     <button id="atBuyOn" class="primary">Buy-in price: …</button>
     <p><small id="atBuyNote"></small></p>
     <button id="atBuySet" class="primary" style="display:none"></button>
+    <label for="atMin">Minimum sure level: <b id="atMinV"></b></label>
+    <input id="atMin" type="range" min="50" max="99" step="1" style="width:100%">
+    <button id="atMinOn" class="primary">Minimum sure: …</button>
+    <p><small id="atMinNote"></small></p>
+    <button id="atMinSet" class="primary" style="display:none"></button>
+    <button id="atCheckOn" class="primary">Price check: …</button>
+    <p><small id="atCheckNote"></small></p>
     <button id="atStart" class="primary">Start auto trading</button>
     <button id="atPause" class="primary">Pause</button>
     <div id="atStudy" class="result" style="display:none;position:sticky;top:0;z-index:20;background:#151827;border:1px solid #3ddc84;padding:6px 10px;font-size:13px;line-height:1.35">
@@ -141,8 +148,43 @@
   $("atBuy").addEventListener("input", () => { put("atBuy", $("atBuy").value); drawBuy(); });
   $("atBuyOn").addEventListener("click", () => sendBuy(!(botBuy && botBuy.on)));
   $("atBuySet").addEventListener("click", () => sendBuy(true));
+  // Skip rules. Saved on the server, so they hold while the app is closed.
+  let botSkip = null;
+  $("atMin").value = get("atMin") || 70;
+  function drawSkip(s) {
+    if (s && typeof s.minOn === "boolean") botSkip = { minOn: s.minOn, minPct: s.minPct, checkOn: s.checkOn };
+    const v = +$("atMin").value;
+    $("atMinV").textContent = v + "%";
+    if (!botSkip) return;
+    $("atMinOn").textContent = `Minimum sure: ${botSkip.minOn ? "🟢 ON at " + botSkip.minPct + "%" : "🔴 OFF"}`;
+    $("atMinNote").textContent = botSkip.minOn
+      ? `It only buys when its pick is at least ${botSkip.minPct}% sure. Weaker rounds are skipped, even after minute 3.`
+      : "Off: after minute 3 it buys its pick however sure it is.";
+    const differs = botSkip.minOn && v !== botSkip.minPct;
+    if ($("atMinSet").style) $("atMinSet").style.display = differs ? "" : "none";
+    $("atMinSet").textContent = `Change minimum to ${v}%`;
+    $("atCheckOn").textContent = `Price check: ${botSkip.checkOn ? "🟢 ON" : "🔴 OFF"}`;
+    $("atCheckNote").textContent = botSkip.checkOn
+      ? "It only buys when its chance is higher than Kalshi's price plus the fee. Many rounds may be skipped."
+      : "Off: it buys without comparing its chance to the price.";
+  }
+  async function sendSkip(change, said) {
+    if (noPin() || !botSkip) return;
+    const data = await call("filters", change);
+    if (!data) { alert("NOT changed. " + $("atMsg").textContent); return; }
+    if (now && now.auto) Object.assign(now.auto, { minOn: data.minOn, minPct: data.minPct, checkOn: data.checkOn });
+    drawSkip(data);
+    alert(said(data));
+    pullNow();
+  }
+  const saidMin = d => (d.minOn ? `Minimum sure level is ON at ${d.minPct}%.` : "Minimum sure level is OFF.");
+  $("atMin").addEventListener("input", () => { put("atMin", $("atMin").value); drawSkip(); });
+  $("atMinOn").addEventListener("click", () => sendSkip({ minOn: !(botSkip && botSkip.minOn), minPct: +$("atMin").value }, saidMin));
+  $("atMinSet").addEventListener("click", () => sendSkip({ minPct: +$("atMin").value }, saidMin));
+  $("atCheckOn").addEventListener("click", () => sendSkip({ checkOn: !(botSkip && botSkip.checkOn) }, d => `Price check is ${d.checkOn ? "ON" : "OFF"}.`));
   function show(s) {
     drawBuy(s.buyInOn, s.buyInPct);
+    drawSkip(s);
     drawWait(s.priceWait, s.exitHigh);
     drawExits(s.exitHigh, s.exitLow);
     $("atMode").textContent = s.mode === "live" ? "REAL MONEY" : "PRACTICE";
@@ -153,6 +195,7 @@
       ${["live", "demo"].map(a => { const x = s.accounts[a]; return `<p><b>${a === "live" ? "Real account" : "Demo account"}${s.mode === a ? " (bot trades this one)" : ""}</b><br>Money left: ${x.balance == null ? e("not shown: " + x.why) : e(money(x.balance))}<br>Total ${a === "live" ? "real" : "demo"} trades: ${e(x.record.tested)}<br>Wins: ${e(x.record.right)}${x.record.tested ? " (" + e(x.record.rightPct) + "%)" : ""} · Losses: ${e(x.record.wrong)}${x.record.tested ? " (" + e(x.record.wrongPct) + "%)" : ""}<br>Total profit/loss: ${e(signed(x.total))}<br>Last 7 days: ${e(signed(x.week.pnl))} (${e(x.week.trades)} trades)</p>`; }).join("")}
       ${s.enabled ? `<p><small>${e(money(s.perTrade))} per trade · daily loss limit ${s.dailyLimit == null ? "none" : e(money(s.dailyLimit))} · one trade per Kalshi round · cash out at ${e(s.exitHigh)}% or ${e(s.exitLow)}%</small></p>` : ""}
       <p><b>Its own trades:</b> ${r.tested ? `${e(r.right)} right and ${e(r.wrong)} wrong out of ${e(r.tested)} tested<br>${e(r.rightPct)}% right · ${e(r.wrongPct)}% wrong<br>Spent ${e(money(r.staked))} · fees ${e(money(r.fees))} · profit/loss ${e(money(r.pnl))}<br>Cashed out high ${e(r.cashedHigh || 0)} · low ${e(r.cashedLow || 0)}` : "no finished trades yet"}${s.waiting ? `<br>${e(s.waiting)} waiting for a result` : ""}</p>
+      ${s.scorecard ? `<p><b>Cash-out scorecard:</b> ${s.scorecard.trades ? `${e(s.scorecard.trades)} finished trade(s)<br>With cash-outs: ${e(signed(s.scorecard.actual))}<br>If all held to the end: ${e(signed(s.scorecard.held))}<br>Cashed out early ${e(s.scorecard.cashedOut)}: helped ${e(s.scorecard.cashOutHelped)}, cost you ${e(s.scorecard.cashOutCost)}` : "no finished trades to compare yet"}</p>` : ""}
       <p><small>Today: ${e(money(s.today.net))} from finished trades</small></p>
       ${s.missing.length ? `<p><small>Still needed on Render: ${e(s.missing.join(", "))}</small></p>` : ""}
       ${rows ? `<ul class="why">${rows}</ul>` : ""}`;
@@ -231,7 +274,7 @@
     await call("start", { mode: chosen, perTrade: per, dailyLimit: lim, exitHigh: +$("atHigh").value, exitLow: +$("atLow").value }).then(data => {
       if (!data) { alert($("atMsg").textContent); return; }
       const at = data.firstRoundAt ? new Date(data.firstRoundAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
-      const text = `AUTO TRADING STARTED on ${names[chosen]}.` + (at ? ` It will not trade this round. Next round begins at ${at}; it studies for the first 2 minutes, then buys by minute 3 unless the price is too high.` + (botBuy && botBuy.on ? ` Buy-in price is ON: it can buy in the first 2 minutes at ${botBuy.pct}% or lower.` : "") + `` : "");
+      const text = `AUTO TRADING STARTED on ${names[chosen]}.` + (at ? ` It will not trade this round. Next round begins at ${at}; it studies for the first 2 minutes, then buys by minute 3 unless the price is too high.` + (botBuy && botBuy.on ? ` Buy-in price is ON: it can buy in the first 2 minutes at ${botBuy.pct}% or lower.` : "") + (botSkip && botSkip.minOn ? ` It skips rounds under ${botSkip.minPct}% sure.` : "") + (botSkip && botSkip.checkOn ? " Price check is ON, so it also skips rounds priced too high for its chance." : "") + `` : "");
       say("✅ " + text);
       alert("✅ " + text);
       pullNow();
@@ -285,7 +328,7 @@
   function drawNow() {
     if (!now) return;
     drawStudy();
-    if (now.auto) { drawWait(now.auto.priceWait, now.auto.exitHigh); drawExits(now.auto.exitHigh, now.auto.exitLow); drawBuy(now.auto.buyInOn, now.auto.buyInPct); }
+    if (now.auto) { drawWait(now.auto.priceWait, now.auto.exitHigh); drawExits(now.auto.exitHigh, now.auto.exitLow); drawBuy(now.auto.buyInOn, now.auto.buyInPct); drawSkip(now.auto); }
     drawTimer();
     cashButton();
     const t = now.trade;
