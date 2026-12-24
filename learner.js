@@ -734,7 +734,7 @@ async function predictLive(deps, symbol, interval, opts = {}) {
     if (isOn("GBM") && gbmP != null) z = (1 - cached.gbmWeight) * z + cached.gbmWeight * Math.log(clampP(gbmP) / (1 - clampP(gbmP)));
     if (isOn("WALKFORWARD")) z *= cached.valFactor;                       // confidence factor from walk-forward validation
     const zShrunk = z * shrink.s;                                          // live results trail the model: shrink confidence
-    const learnedDir = memory.directionAdjust(symbol, interval, zShrunk, votesByName); // identical until real results exist
+    const learnedDir = memory.directionAdjust(symbol, interval, zShrunk, votesByName, blend.apply(zShrunk, ms).log); // identical until real results exist
     const kx = kctx.apply(interval, learnedDir.z, kxFeatures);       // changes nothing until it has proven it helps
     const zf = kx.z, up = zf >= 0, pModel = sigm(zf);
     // ---- 2) THEN the market state, event / order-flow / derivatives trims: confidence only. Never change `up`. ----
@@ -944,6 +944,29 @@ async function kalshiLearnFor(kalshi, r, interval, direction, now, deps, symbol,
 // go only into the Kalshi records (marked "auto"), never onto the bot's own scoreboard. KALSHI_AUTO=off stops it.
 // It also reads the price every few seconds in each round's final minute (for the last-minute math).
 // Works only while the server is awake.
+// Once every 15-minute round the bot also studies the main BTC call with that moment's volatility, volume and market
+// state: 15 minutes later it is checked against the real price and learned. Kept apart from the scoreboard and History.
+const study = [];
+async function studyDue(deps) {
+  const due = study.filter(p => !p.outcome && Date.now() >= p.resolvesAt + 120e3);
+  if (!due.length) return;
+  const c = await deps.getCandles("BTC/USD", "1min", 1000, 60e3);
+  for (const p of due) {
+    const ex = c.find(x => x.t >= p.resolvesAt - 30e3);
+    if (!ex) continue;
+    if (ex.t - p.resolvesAt > 5 * 60e3 || ex.o === p.price) p.outcome = "VOID";
+    else p.outcome = (p.direction === "UP") === (ex.o > p.price) ? "WIN" : "LOSS";
+  }
+  memory.learnResolved(study);
+  for (let i = study.length - 1; i >= 0; i--) if (study[i].outcome) study.splice(i, 1);
+}
+function studyAdd(r, now) {
+  study.push({ id: "study-" + now, symbol: "BTC/USD", interval: "15min", direction: r.up ? "UP" : "DOWN", pUp: +r.p.toFixed(4),
+    price: r.price, resolvesAt: now + IV_MS["15min"], zBase: +r.zBase.toFixed(4), ms: r.msLog,
+    strategies: r.strategies.map(s => ({ name: s.name, vote: s.signal === "UP" ? 1 : s.signal === "DOWN" ? -1 : 0 })) });
+  if (study.length > 50) study.shift();
+}
+
 function startAutoKalshi(deps) {
   if (String(process.env.KALSHI_AUTO || "").toLowerCase() === "off") return;
   const done = new Set();
@@ -957,6 +980,7 @@ function startAutoKalshi(deps) {
         const c = await require("./crypto-feeds").getCompositePrice({ symbol: "BTC/USD" });
         if (c) require("./kalshi-learn").addTick(L.closeTime, c.price, Date.now(), L.ticker);
       }
+      studyDue(deps).catch(() => {});
       const at = [10, 5, 2].find(t => left <= t && left > t - 1);
       if (!at || busy || done.has(L.ticker + at)) return;
       busy = true; done.add(L.ticker + at);
@@ -964,6 +988,7 @@ function startAutoKalshi(deps) {
       try {
         const r = await predictLive(deps, "BTC/USD", "15min", { auto: true });
         if (!r.stale) {
+          if (at === 10) studyAdd(r, Date.now());
           const kalshi = await kalshiFor("BTC/USD");
           await kalshiLearnFor(kalshi, r, "15min", r.up ? "UP" : "DOWN", Date.now(), deps, "BTC/USD", true);
         }

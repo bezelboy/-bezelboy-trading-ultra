@@ -295,6 +295,9 @@ function features(rec) {
     liveMovement: rec.liveMove || 0,
     trendingWithCall: rec.regime === "trending" ? bot : 0,
     rangingWithCall: rec.regime === "ranging" ? bot : 0,
+    // Volatility meter and volume at the moment of the call (0-100 each, real exchange data; 0 weight until learned)
+    volatilityWithCall: Number.isFinite(rec.volMeter) ? bot * clamp((rec.volMeter - 50) / 50, -1, 1) : 0,
+    volumeWithCall: Number.isFinite(rec.volumePct) ? bot * clamp((rec.volumePct - 50) / 50, -1, 1) : 0,
     targetDistance: Number.isFinite(rec.targetZ) ? clamp(rec.targetZ, -4, 4) / 2 : 0,
     targetChance: Number.isFinite(rec.targetUpPct) ? (rec.targetUpPct - 50) / 50 : 0,
     // How often each side came back into 30-40% and still won, over the last 45 min and the last hour (0 if none yet)
@@ -319,6 +322,8 @@ function extraInputs(r) {
     htfBias: Number.isFinite(r.htfBias) ? r.htfBias : null,
     liveMove: mv.direction === "rising" ? 1 : mv.direction === "falling" ? -1 : 0,
     regime: ms.regime || null,
+    volMeter: Number.isFinite(ms.meter) ? ms.meter : null,
+    volumePct: ms.volume && Number.isFinite(ms.volume.percentile) ? ms.volume.percentile : null,
     ...outsideInputs(r)
   };
 }

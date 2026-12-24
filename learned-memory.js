@@ -37,6 +37,33 @@ const DIR_FULL_AT = 100, REV_FULL_AT = 150;
 const DECAY = 0.9986;                                   // per finished prediction: half-life about 500
 const REV_KEYS = ["whipsaw", "volatility", "volume", "movement", "strategies", "htf"];
 
+// Volatility, volume and choppiness at the moment of the call (the saved market-state log: meter, volPct, whip, 0-100).
+// They have no up or down of their own, so each is signed by the model's lean: the bot learns whether its calls
+// deserve more or less trust in that kind of market. Weights start at 0 and are capped tighter than the others.
+const CAP_MKT = 0.15;
+function marketVotes(z, ms) {
+  const out = {};
+  if (!ms || !Number.isFinite(z)) return out;
+  const side = z >= 0 ? 1 : -1;
+  for (const [name, v] of [["Market: volatility", ms.meter], ["Market: volume", ms.volPct], ["Market: choppiness", ms.whip]]) {
+    if (Number.isFinite(v) && v !== 50) out[name] = side * clamp((v - 50) / 50, -1, 1);
+  }
+  return out;
+}
+// Results learned before market conditions were added: teach those weights from the saved readings, once each.
+function learnMarketPast(p) {
+  p.mk = true;
+  const m = mem.markets[p.symbol + "|" + p.interval], mv = marketVotes(p.zBase, p.ms);
+  if (!m || !Object.keys(mv).length) return false;
+  const y = (p.outcome === "WIN") === (p.direction === "UP") ? 1 : 0;
+  let s = p.zBase + m.b;
+  for (const x of p.strategies || []) if (x.vote) s += (m.d[x.name] || 0) * x.vote;
+  for (const k of Object.keys(mv)) s += (m.d[k] || 0) * mv[k];
+  const err = sig(s) - y;
+  for (const k of Object.keys(mv)) { const d = m.d[k] || 0; m.d[k] = clamp(d - LR_DIR * (err * mv[k] + L2 * d), -CAP_MKT, CAP_MKT); }
+  return true;
+}
+
 const sig = z => 1 / (1 + Math.exp(-z));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const r3 = v => +Number(v).toFixed(3);
@@ -99,13 +126,16 @@ function learnOne(p) {
     const m = mem.markets[key] || (mem.markets[key] = { n: 0, wins: 0, b: 0, d: {}, w: 0, upPred: 0, upAct: 0 });
     const votes = {};
     for (const s of p.strategies || []) if (s.vote) votes[s.name] = s.vote;
+    Object.assign(votes, marketVotes(p.zBase, p.ms));
+    p.mk = true;
     let s = p.zBase + m.b;
     for (const k of Object.keys(votes)) s += (m.d[k] || 0) * votes[k];
     const err = sig(s) - y;
     m.b = clamp(m.b - LR_DIR * (err + L2 * m.b), -CAP_DIR_B, CAP_DIR_B);
     for (const k of Object.keys(votes)) {
       const dk = m.d[k] || 0;
-      m.d[k] = clamp(dk - LR_DIR * (err * votes[k] + L2 * dk), -CAP_DIR_D, CAP_DIR_D);
+      const cap = k.startsWith("Market: ") ? CAP_MKT : CAP_DIR_D;
+      m.d[k] = clamp(dk - LR_DIR * (err * votes[k] + L2 * dk), -cap, cap);
     }
     m.n++;
     if (p.outcome === "WIN") m.wins++;
@@ -147,6 +177,7 @@ function learnResolved(list) {
   const seen = new Set(mem.learnedIds);
   let count = 0;
   for (const p of list) {
+    if (p.learned && !p.mk && remoteLoaded && (p.outcome === "WIN" || p.outcome === "LOSS") && p.ms) { if (learnMarketPast(p)) count++; continue; }
     if (p.learned || (p.outcome !== "WIN" && p.outcome !== "LOSS")) continue;
     p.learned = true;
     const key = p.id + "|" + p.symbol + "|" + p.interval;
@@ -161,7 +192,8 @@ function learnResolved(list) {
 
 // ---------- applying what was learned ----------
 // z = the model's log-odds (after its own live-results shrink). votes = { strategyName: +1 | -1 | 0 }.
-function directionAdjust(symbol, interval, z, votes) {
+function directionAdjust(symbol, interval, z, votes, ms) {
+  votes = { ...votes, ...marketVotes(z, ms) };
   const none = { z, adj: 0, ramp: 0, n: 0, applied: false };
   if (isOff() || dirOff()) return none;
   const m = mem.markets[symbol + "|" + interval];

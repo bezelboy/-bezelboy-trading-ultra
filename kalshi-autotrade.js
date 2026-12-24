@@ -168,6 +168,41 @@ async function positionOf(ticker, acct) {
   return (pos.market_positions || []).filter(p => p.ticker === ticker).reduce((a, p) => a + Number(p.position_fp ?? p.position ?? 0), 0);
 }
 
+// ---------- selling ----------
+// Sells what is still held of one trade at this price or better, right now or not at all. why: high, low or manual.
+// Returns how many contracts sold.
+async function sellNow(t, price, why) {
+  const up = t.direction === "UP", yesPrice = up ? price : 1 - price;
+  t.selling = { price, why };
+  if (!(await save())) { delete t.selling; S.note = "Could not save to Upstash, so nothing was sold."; return 0; }
+  try {
+    const o = await kalshi("POST", "/portfolio/events/orders", {
+      ticker: t.ticker, client_order_id: `bb-x-${t.ticker}-${Date.now()}`, side: up ? "ask" : "bid", count: String(held(t)),
+      price: yesPrice.toFixed(4), time_in_force: "immediate_or_cancel", self_trade_prevention_type: "taker_at_cross", reduce_only: true
+    }, t.mode);
+    delete t.selling;
+    const filled = Number(o.fill_count);
+    if (filled > 0) {
+      const avg = Number(o.average_fill_price), per = avg > 0 ? +(up ? avg : 1 - avg).toFixed(4) : price;
+      bookSale(t, filled, per);
+      delete good[t.mode]; delete seen[t.mode];
+      t.exit = why;
+      S.note = `Cashed out ${filled} ${t.direction} at ${(per * 100).toFixed(1)}% (${why === "manual" ? "your Cash out button" : `your ${why} number`}).`;
+      if (held(t) <= 0) { finish(t, 0, null); return filled; }
+    }
+    save();
+    return filled > 0 ? filled : 0;
+  } catch (e) {
+    if (e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 409) {
+      delete t.selling;
+      S.note = `Could not cash out: ${e.message}`;
+      if ((await positionOf(t.ticker, t.mode)) === 0) { t.status = "closed by hand"; t.closedAt = Date.now(); }
+      save();
+    } else S.note = "Kalshi did not confirm the cash out. Checking what is still held.";
+    return 0;
+  }
+}
+
 // ---------- cash out ----------
 // Runs even while paused, so a trade that is already open stays protected.
 async function watch() {
@@ -186,32 +221,7 @@ async function watch() {
       const pctNow = price * 100;
       const why = pctNow >= S.exitHigh - 1e-9 ? "high" : pctNow <= S.exitLow + 1e-9 ? "low" : null;
       if (!why) continue;
-      const up = t.direction === "UP", yesPrice = up ? price : 1 - price;
-      t.selling = { price, why };
-      if (!(await save())) { delete t.selling; continue; }
-      try {
-        const o = await kalshi("POST", "/portfolio/events/orders", {
-          ticker: t.ticker, client_order_id: `bb-x-${t.ticker}-${Date.now()}`, side: up ? "ask" : "bid", count: String(held(t)),
-          price: yesPrice.toFixed(4), time_in_force: "immediate_or_cancel", self_trade_prevention_type: "taker_at_cross", reduce_only: true
-        }, t.mode);
-        delete t.selling;
-        const filled = Number(o.fill_count);
-        if (filled > 0) {
-          const avg = Number(o.average_fill_price), per = avg > 0 ? +(up ? avg : 1 - avg).toFixed(4) : price;
-          bookSale(t, filled, per);
-          t.exit = why;
-          S.note = `Cashed out ${filled} ${t.direction} at ${(per * 100).toFixed(1)}% (your ${why} number).`;
-          if (held(t) <= 0) { finish(t, 0, null); continue; }
-        }
-        save();
-      } catch (e) {
-        if (e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 409) {
-          delete t.selling;
-          S.note = `Could not cash out: ${e.message}`;
-          if ((await positionOf(t.ticker, t.mode)) === 0) { t.status = "closed by hand"; t.closedAt = Date.now(); }
-          save();
-        } else S.note = "Kalshi did not confirm the cash out. Checking what is still held.";
-      }
+      await sellNow(t, price, why);
     } catch (e) { S.note = e.message || "Cash-out check failed."; }
   }
 }
@@ -285,6 +295,7 @@ async function place(call, market) {
       rec.count = filled; rec.costPer = per; rec.cost = cents(filled * per);
       rec.fee = o.average_fee_paid != null ? cents(feeEach * filled) : feeFor(filled, per);
       rec.status = "open"; t.attempts = 0;
+      delete good[rec.mode]; delete seen[rec.mode];
       S.note = `Bought ${call.direction}: ${filled} contract(s) for $${rec.cost} + $${rec.fee} fee.`;
     }
   } catch (e) {
@@ -317,6 +328,7 @@ async function tick() {
     if (t.hands || mine.some(x => x.ticker === m.ticker && (x.status === "open" || x.status === "unconfirmed"))) return;
     // One trade per Kalshi round: after it ends (held or cashed out) the next one waits for the next round.
     if (mine.some(x => x.ticker === m.ticker)) return;
+    if (S.startedAt && Date.parse(m.close_time) - ROUND_MS < S.startedAt) { S.note = "Started. Waiting for the next round to begin."; return; }
     if (elapsed < WAIT_MS || left < LAST_MS) return;
     const must = elapsed >= MUST_MS;
     if (!must && t.early) return;
@@ -394,10 +406,58 @@ async function status() {
   const money = await accounts();
   const T = S.totals[mode()], mine = S.trades.filter(t => t.mode === mode());
   return {
+    firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null,
     accounts: money, mode: mode(), enabled: S.enabled, perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
     today: today(), record: { ...T, rightPct: T.tested ? +(100 * T.right / T.tested).toFixed(1) : null, wrongPct: T.tested ? +(100 * T.wrong / T.tested).toFixed(1) : null },
     waiting: mine.filter(t => t.status === "open" || t.status === "unconfirmed").length,
     recent: mine.slice(-10).reverse()
+  };
+}
+// ---------- the trade it is in right now, with live numbers ----------
+// Public Kalshi market reads and exchange prices (no key used), each shared between viewers. A number that could not
+// be read for 10 seconds is left out rather than shown old.
+const liveCache = {};
+function shared(key, read, every = 900) {
+  const c = liveCache[key] || (liveCache[key] = { tried: 0, at: 0, v: null, run: null });
+  if (!c.run && Date.now() - c.tried >= every) {
+    c.tried = Date.now();
+    c.run = read().then(v => { if (v != null) { c.v = v; c.at = Date.now(); } }, () => {}).then(() => { c.run = null; });
+  }
+  return Promise.resolve(c.run).then(() => (Date.now() - c.at < 10e3 ? c.v : null));
+}
+const publicMarket = (acct, ticker) => shared(`${acct}:${ticker}`, async () => {
+  const r = await fetch(`${HOSTS[acct]}${API}/markets/${encodeURIComponent(ticker)}`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(5000) });
+  return r.ok ? (await r.json()).market || null : null;
+});
+const btcNow = () => shared("btc", () => require("./crypto-feeds").getCompositePrice({ symbol: "BTC/USD" }), 1900);
+const asPct = v => (Number(v) > 0 && Number(v) < 1 ? +(100 * Number(v)).toFixed(1) : null);
+async function liveView() {
+  const open = S.trades.filter(t => (t.status === "open" || t.status === "unconfirmed") && Date.parse(t.closeTime) > Date.now());
+  const t = open.filter(x => x.mode === mode()).pop() || open.pop();
+  if (!t) return { now: Date.now(), trade: null };
+  const [real, demo, btc] = await Promise.all([publicMarket("live", t.ticker), t.mode === "demo" ? publicMarket("demo", t.ticker) : null, btcNow()]);
+  const own = t.mode === "demo" ? demo : real, sell = own ? sellPrice(t.direction, own) : null;
+  const m = real || demo;
+  // Money on this trade right now, and the account since Start was pressed.
+  const paid = cents(t.cost + t.fee), n = held(t), soldNet = (t.proceeds || 0) - (t.sellFee || 0);
+  const worth = sell == null ? null : cents(n * sell);
+  const pnlNow = worth == null ? null : cents(worth - feeFor(n, sell) + soldNet - paid);
+  const bal = await balanceOf(t.mode), begin = (S.startBal || {})[t.mode];
+  const total = bal.balance != null && worth != null ? cents(bal.balance + worth) : null;
+  return {
+    now: Date.now(),
+    money: {
+      paid, worth, pnlNow, pnlPct: pnlNow == null || !paid ? null : +(100 * pnlNow / paid).toFixed(1),
+      ifWin: cents(n + soldNet - paid), ifLose: cents(soldNet - paid),
+      startBalance: begin != null ? begin : null, cash: bal.balance, total,
+      sinceStart: total != null && begin != null ? cents(total - begin) : null,
+      sinceStartPct: total != null && begin > 0 ? +(100 * (total - begin) / begin).toFixed(1) : null
+    },
+    trade: { ticker: t.ticker, mode: t.mode, direction: t.direction, status: t.status, count: held(t), costPer: t.costPer, cost: t.cost, fee: t.fee, closeTime: t.closeTime },
+    market: m ? { from: real ? "live" : "demo", target: m.floor_strike ?? null, upPct: asPct(m.yes_ask_dollars), downPct: asPct(m.no_ask_dollars) } : null,
+    demoTarget: demo ? demo.floor_strike ?? null : null,
+    sellPct: sell == null ? null : +(100 * sell).toFixed(1),
+    btc: btc ? { price: btc.price, sources: btc.sources } : null
   };
 }
 const dollars = v => { const n = Number(v); return Number.isFinite(n) && n >= 1 && n <= 100 ? cents(n) : null; };
@@ -413,6 +473,7 @@ function register(app, opts) {
   app.get("/api/autotrade/info", async (req, res) => { if (!(await ready(res))) return; res.json({ mode: mode(), missing: missing() }); });
   // Balances and records can be seen without the PIN (owner's choice). Trading and switching still need it.
   app.get("/api/autotrade/view", async (req, res) => { if (!(await ready(res))) return; res.json(await status()); });
+  app.get("/api/autotrade/live", async (req, res) => { if (!(await ready(res))) return; res.json(await liveView()); });
   app.post("/api/autotrade/status", async (req, res) => { if (!pinOk(req, res) || !(await ready(res))) return; res.json(await status()); });
   app.post("/api/autotrade/start", async (req, res) => {
     if (!pinOk(req, res) || !(await ready(res))) return;
@@ -426,9 +487,15 @@ function register(app, opts) {
     if (lim != null && per > lim) return res.status(400).json({ error: "Amount per trade can't be more than the daily loss limit." });
     const high = Number(req.body.exitHigh), low = Number(req.body.exitLow);
     if (!(high >= 1 && high <= 100 && low >= 1 && low <= 100 && low < high)) return res.status(400).json({ error: "Cash-out numbers must be 1% to 100%, with the low one under the high one." });
-    try { await readBalance(mode()); }
+    try {
+      const j = await readBalance(mode());
+      const n = j.balance_dollars != null ? Number(j.balance_dollars) : Number(j.balance) / 100;
+      if (!S.enabled && Number.isFinite(n)) S.startBal = { ...(S.startBal || {}), [mode()]: cents(n) };
+    }
     catch (e) { return res.status(400).json({ error: e.status === 429 ? "Kalshi is busy (too many requests). Wait a minute and tap Start again." : `Kalshi (${mode()}) did not accept the key: ${e.message}` }); }
-    S.perTrade = per; S.dailyLimit = lim; S.exitHigh = high; S.exitLow = low; S.enabled = true; S.note = "Running."; save();
+    S.perTrade = per; S.dailyLimit = lim; S.exitHigh = high; S.exitLow = low;
+    if (!S.enabled) S.startedAt = Date.now();   // changing numbers while running does not skip a round
+    S.enabled = true; S.note = "Running."; save();
     res.json(await status());
   });
   // Demo / Real switch. Always leaves the bot paused, so nothing trades on the new account until Start is pressed.
@@ -450,6 +517,24 @@ function register(app, opts) {
     S.enabled = false; S.chosen = to; S.mode = to; S.note = `Switched to ${name}. Press Start to trade.`;
     await save();
     res.json(await status());
+  });
+  // The Cash out button: sells the open trade shown in the app. Works while paused too.
+  app.post("/api/autotrade/cashout", async (req, res) => {
+    if (!pinOk(req, res) || !(await ready(res))) return;
+    for (let i = 0; busy && i < 150; i++) await new Promise(r => setTimeout(r, 100));   // never sell while the bot is mid-step
+    if (busy) return res.status(409).json({ error: "The bot is finishing a step. Tap Cash out again." });
+    busy = true;
+    try {
+      const t = S.trades.find(x => x.status === "open" && x.ticker === req.body.ticker && x.mode === req.body.mode && Date.parse(x.closeTime) > Date.now());
+      if (!t) return res.status(400).json({ error: "There is no open trade to cash out." });
+      if (t.selling) return res.status(409).json({ error: "A sale is still being checked. Try again in a few seconds." });
+      const m = (await kalshi("GET", `/markets/${t.ticker}`, null, t.mode)).market, price = m && sellPrice(t.direction, m);
+      if (price == null) return res.status(400).json({ error: "Nobody is buying your side on Kalshi right now, so it could not sell." });
+      const n = held(t), filled = await sellNow(t, price, "manual");
+      if (!filled) return res.status(400).json({ error: S.note.startsWith("Cashed") || !/cash out|sold|confirm/i.test(S.note) ? "Nothing sold: the price moved. Tap Cash out again." : S.note });
+      res.json({ ...(await status()), cashed: { filled, of: n, pnl: t.status === "settled" ? t.pnl : null } });
+    } catch (e) { res.status(502).json({ error: e.message || "Cash out failed." }); }
+    finally { busy = false; }
   });
   app.post("/api/autotrade/pause", async (req, res) => {
     if (!pinOk(req, res) || !(await ready(res))) return;

@@ -31,6 +31,8 @@
     <input id="atLow" type="range" min="1" max="100" step="1" style="width:100%">
     <button id="atStart" class="primary">Start auto trading</button>
     <button id="atPause" class="primary">Pause</button>
+    <div id="atNow" class="result"><strong>Current trade</strong><p>Loading…</p></div>
+    <button id="atCash" class="primary" style="display:none">Cash out now</button>
     <div id="atOut" class="result" aria-live="polite"><strong>Auto trading</strong><p>Loading balances…</p></div>`;
   anchor.after(el);
   const $ = id => document.getElementById(id);
@@ -124,12 +126,80 @@
     if (!verified) { say("Type your PIN and press Enter first."); return; }
     const per = +$("atPer").value, lim = $("atNoLim").checked ? null : +$("atLim").value;
     if (chosen === "live" && !confirm(`REAL MONEY: $${per} per trade, one trade every 15-minute round, daily loss limit ${lim == null ? "NONE" : "$" + lim}. Start?`)) return;
-    if (await call("start", { mode: chosen, perTrade: per, dailyLimit: lim, exitHigh: +$("atHigh").value, exitLow: +$("atLow").value })) say(`Started on ${names[chosen]}.`);
+    await call("start", { mode: chosen, perTrade: per, dailyLimit: lim, exitHigh: +$("atHigh").value, exitLow: +$("atLow").value }).then(data => {
+      if (!data) return;
+      const at = data.firstRoundAt ? new Date(data.firstRoundAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
+      const text = `AUTO TRADING STARTED on ${names[chosen]}.` + (at ? ` It will not trade this round. Next round begins at ${at}; it buys 2 to 3 minutes into it.` : "");
+      say("✅ " + text);
+      alert("✅ " + text);
+    });
   });
   $("atPause").addEventListener("click", async () => {
     if (!verified) { say("Type your PIN and press Enter first."); return; }
     if (await call("pause")) say("Paused.");
   });
+  // The trade it is in now. New numbers about every second; the clock counts down every second.
+  let now = null, skew = 0, asking = false, got = 0;
+  const moved = {};   // key -> { v, arrow }: which way a number went the last time it changed
+  const way = (k, v) => { const m = moved[k]; if (v == null) return ""; if (!m) moved[k] = { v, arrow: "" }; else if (v !== m.v) moved[k] = { v, arrow: v > m.v ? " ▲" : " ▼" }; return moved[k].arrow; };
+  const usd = v => "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const pc = v => (v == null ? "—" : v + "%");
+  const cashButton = () => {
+    const open = now && now.trade && now.trade.status === "open" && Date.now() - got <= 10e3;
+    if ($("atCash").style) $("atCash").style.display = open ? "" : "none";
+    $("atCash").textContent = "Cash out now" + (open && now.money && now.money.worth != null ? ` (about ${usd(now.money.worth)})` : "");
+  };
+  function drawNow() {
+    if (!now) return;
+    cashButton();
+    const t = now.trade;
+    if (Date.now() - got > 10e3) { $("atNow").innerHTML = "<strong>Current trade</strong><p>Lost the live connection. Trying again…</p>"; return; }
+    if (!t) { $("atNow").innerHTML = "<strong>Current trade</strong><p>Not in a trade right now.</p>"; return; }
+    const m = now.market, left = Math.max(0, Math.round((Date.parse(t.closeTime) - (Date.now() + skew)) / 1000));
+    const target = m && m.target != null ? Number(m.target) : null, price = now.btc ? now.btc.price : null;
+    const gap = target != null && price != null ? price - target : null;
+    const $$ = v => (v == null ? "—" : e(usd(v)));
+    const pm = v => (v == null ? "—" : `<span style="color:${v > 0 ? "#3ddc84" : v < 0 ? "#ff6b6b" : "inherit"}">${v > 0 ? "+" : v < 0 ? "-" : ""}${e(usd(Math.abs(v)))}</span>`);
+    const pp = v => (v == null ? "" : ` (${v > 0 ? "+" : ""}${e(v)}%)`);
+    const y = now.money;
+    const cash = y ? `<p style="font-size:24px"><b>${y.pnlNow == null ? "—" : (y.pnlNow > 0 ? "WINNING " : y.pnlNow < 0 ? "LOSING " : "EVEN ") + pm(y.pnlNow) + pp(y.pnlPct)}</b><br><small>on this trade right now, after fees</small></p>
+      <p>You put in: <b>${$$(y.paid)}</b><br>Worth now if sold: <b>${$$(y.worth)}</b><br>If it wins: <b>${pm(y.ifWin)}</b> · If it loses: <b>${pm(y.ifLose)}</b></p>
+      <p>Balance when you pressed Start: <b>${$$(y.startBalance)}</b><br>Cash now: <b>${$$(y.cash)}</b><br>Cash + this trade: <b>${$$(y.total)}</b><br>Since Start: <b>${pm(y.sinceStart)}${pp(y.sinceStartPct)}</b></p>` : "";
+    $("atNow").innerHTML = `<strong>IN A TRADE: ${e(t.direction)} · ${t.mode === "live" ? "REAL MONEY" : "DEMO"}</strong>
+      <p>${t.status === "unconfirmed" ? "Order not confirmed yet<br>" : ""}${e(t.count)} contract(s) at ${e((t.costPer * 100).toFixed(1))}¢ · paid ${e(usd(t.cost))} + ${e(usd(t.fee))} fee</p>
+      ${cash}
+      <p style="font-size:28px"><b>${left ? Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0") : "Time is up"}</b><br><small>Kalshi time left</small></p>
+      <p>Kalshi target price: <b>${target == null ? "—" : e(usd(target))}</b><br>Bitcoin now: <b>${price == null ? "—" : e(usd(price))}${way("btc", price)}</b>${gap == null ? "" : `<br>${e(usd(Math.abs(gap)))} ${gap >= 0 ? "above" : "below"} the target`}</p>
+      <p>Kalshi UP: <b>${e(pc(m && m.upPct))}${way("up", m ? m.upPct : null)}</b> · DOWN: <b>${e(pc(m && m.downPct))}${way("down", m ? m.downPct : null)}</b>${m && m.from === "demo" ? " (demo market)" : ""}<br>Your side sells for: <b>${e(pc(now.sellPct))}</b></p>
+      ${t.mode === "demo" && now.demoTarget != null && target != null && Number(now.demoTarget) !== target ? `<p>Demo market target (your demo trade uses this): <b>${e(usd(now.demoTarget))}</b></p>` : ""}
+      <p><small>Bitcoin is the average of exchange prices, so it can differ a little from Kalshi's own price.${t.mode === "demo" ? " Demo cash-outs use the demo market's sell price." : ""}</small></p>`;
+  }
+  $("atCash").addEventListener("click", async () => {
+    const t = now && now.trade;
+    if (!t) return;
+    if (!verified) { say("Type your PIN and press Enter first."); alert("Type your PIN and press Enter first, then tap Cash out."); return; }
+    const about = now.money && now.money.worth != null ? ` for about ${usd(now.money.worth)}` : "";
+    if (!confirm(`Cash out your ${t.direction} trade (${t.mode === "live" ? "REAL MONEY" : "demo"}) now${about}?`)) return;
+    say("Cashing out…");
+    const data = await call("cashout", { ticker: t.ticker, mode: t.mode });
+    if (!data) { alert("NOT cashed out. " + $("atMsg").textContent); return; }
+    const c = data.cashed;
+    const text = c.filled < c.of ? `Sold ${c.filled} of ${c.of}. Tap Cash out again for the rest.` : `CASHED OUT.${c.pnl == null ? "" : ` ${c.pnl >= 0 ? "Won" : "Lost"} ${usd(Math.abs(c.pnl))} after fees.`}`;
+    say("✅ " + text);
+    alert("✅ " + text);
+    pullNow();
+  });
+  async function pullNow() {
+    if (asking) return;
+    asking = true;
+    try {
+      const res = await fetch(`${API_BASE}/api/autotrade/live`);
+      if (res.ok) { now = await res.json(); got = Date.now(); skew = (now.now || got) - got; drawNow(); }
+    } catch (_) {}
+    asking = false;
+  }
+  setInterval(() => { if (document.hidden) return; pullNow(); drawNow(); }, 1000);
+  pullNow();
   setInterval(() => { if (!document.hidden) verified ? call("status") : view(); }, 15000);
   mark();
   view();
