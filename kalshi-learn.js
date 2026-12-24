@@ -114,7 +114,7 @@ async function init() {
       const all = records.concat(added);
       // A restarted server starts empty (no updatedAt), so the saved copy always wins then.
       S = !S.updatedAt || String(meta.updatedAt) >= String(S.updatedAt)
-        ? Object.assign(fresh(), meta, { records: all }) : Object.assign(S, { records: all, lab: S.lab || meta.lab, inputCheck: S.inputCheck || meta.inputCheck });
+        ? Object.assign(fresh(), meta, { records: all }) : Object.assign(S, { records: all, lab: S.lab || meta.lab, inputCheck: S.inputCheck || meta.inputCheck, slow: S.slow || meta.slow });
       added.forEach((_, i) => dirtyChunks.add(Math.floor((records.length + i) / CHUNK)));
       try { fs.writeFileSync(FILE, JSON.stringify(S)); } catch (_) {}
     }
@@ -322,6 +322,55 @@ function features(rec) {
   for (const [tf, a] of Object.entries(rec.analyzers || {})) if (a && a.vote) f["analyzer " + tf] = a.vote;
   return f;
 }
+// ---------- slow learner ----------
+// A second learner beside the first: same inputs, same results, but it changes its mind five times more slowly. It runs
+// quietly and its lean is saved with every prediction before the result is known. It takes over as "the learned lean"
+// only while it is proven more accurate than the first one on your real rounds: at least 200 rounds, smaller error by 2
+// standard errors and at least as many calls right. It goes back the moment that stops being true. Either learner still
+// has to beat the target call before it can change the Kalshi call.
+const SLOW_LR = 0.01, SLOW_MIN = 200, SLOW_WINDOW = 500, SLOW_SE = 2;
+function leanSlow(f) {
+  let z = 0; const off = droppedFor("lean"), w = S.slow ? S.slow.weights : {};
+  for (const [k, v] of Object.entries(f)) if (!off.has(k)) z += (w[k] || 0) * v;
+  return sig(z);
+}
+function learnSlow(rec) {
+  const f = features(rec), err = leanSlow(f) - (rec.winner === "UP" ? 1 : 0), w = S.slow.weights;
+  for (const [k, v] of Object.entries(f)) w[k] = clamp((w[k] || 0) - SLOW_LR * (err * v + L2 * (w[k] || 0)), -3, 3);
+}
+// Both learners, side by side, on the newest graded rounds (one record per round).
+function slowProof() {
+  const seen = new Set();
+  const done = scored().filter(x => x.winner && x.fastLeanUpPct != null && x.slowLeanUpPct != null && !seen.has(x.ticker) && seen.add(x.ticker)).slice(-SLOW_WINDOW);
+  const n = done.length, loss = (pct, y) => -Math.log(clamp(y ? pct / 100 : 1 - pct / 100, 0.001, 1));
+  const right = k => done.filter(x => (x[k] >= 50) === (x.winner === "UP")).length;
+  const d = done.map(x => loss(x.fastLeanUpPct, x.winner === "UP") - loss(x.slowLeanUpPct, x.winner === "UP"));
+  const mean = n ? d.reduce((a, b) => a + b, 0) / n : 0;
+  const sd = n > 1 ? Math.sqrt(d.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1)) : 0;
+  const a = right("fastLeanUpPct"), b = right("slowLeanUpPct");
+  return {
+    inUse: n >= SLOW_MIN && sd > 0 && mean / (sd / Math.sqrt(n)) >= SLOW_SE && b >= a,
+    rounds: n, needed: SLOW_MIN, currentRightPct: n ? r1((a / n) * 100) : null, slowRightPct: n ? r1((b / n) * 100) : null
+  };
+}
+// The first time: go through your saved rounds in order, predicting each one before learning it, so it starts with the
+// same experience as the first learner and there is an honest side-by-side record.
+function seedSlow() {
+  if (S.slow || !remoteLoaded) return;
+  S.slow = { weights: {} };
+  const rounds = new Map();
+  S.records.forEach((x, i) => { if (!rounds.has(x.ticker)) rounds.set(x.ticker, []); rounds.get(x.ticker).push([x, i]); });
+  for (const round of rounds.values()) {
+    for (const [x, i] of round) {
+      x.slowLeanUpPct = r1(leanSlow(features(x)) * 100);
+      if (x.learnedFromAtTheTime >= GATE_TRAINED_AFTER && x.learnedLeanUpPct != null) x.fastLeanUpPct = x.learnedLeanUpPct;
+      dirtyChunks.add(Math.floor(i / CHUNK));
+    }
+    for (const [x] of round) if (x.winner) learnSlow(x);
+  }
+  save();
+}
+
 // -1..1: how far a price sits above (+) or below (-) the target; 1 means 0.2% of the price or more.
 const vsTarget = (p, target) => (p > 0 && Number(target) > 0 ? clamp((p - target) / (target * 0.002), -1, 1) : 0);
 // Inputs the input check (below) has proven the calls do better without. They are ignored, never deleted.
@@ -537,7 +586,10 @@ function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy
       winner: null, outcome: null, modelOutcome: null, why: null
     };
     if (!dup) {
-      rec.learnedLeanUpPct = r1(leanUp(features(rec)) * 100);   // histZ is already on rec (set below via allInLayers)
+      const f = features(rec);                                    // histZ is already on rec (set below via allInLayers)
+      rec.fastLeanUpPct = r1(leanUp(f) * 100);
+      rec.slowLeanUpPct = S.slow ? r1(leanSlow(f) * 100) : null;
+      rec.learnedLeanUpPct = S.slow && slowProof().inUse ? rec.slowLeanUpPct : rec.fastLeanUpPct;
       rec.learnedFromAtTheTime = S.totals.resolved;
       if (trader) rec.trader = true;
       if (lab) rec.lab = true;            // one per round: the test lab's first pick
@@ -558,10 +610,12 @@ function wilsonLow(k, n, z = 1.96) {
 // baseline "model": learned lean vs the model's own call. baseline "target": learned lean vs the Kalshi target call.
 function gate(baseline = "model") {
   const seen = new Set();                                   // several taps in one round count as one round
-  const judged = scored().filter(x => x.winner && x.learnedLeanUpPct != null && x.learnedFromAtTheTime >= GATE_TRAINED_AFTER &&
+  const key = S.slow && slowProof().inUse ? "slowLeanUpPct" : "fastLeanUpPct";
+  const leanOf = x => x[key] ?? x.learnedLeanUpPct;
+  const judged = scored().filter(x => x.winner && leanOf(x) != null && x.learnedFromAtTheTime >= GATE_TRAINED_AFTER &&
     (baseline !== "target" || x.targetDirection) && !seen.has(x.ticker) && seen.add(x.ticker)).slice(-GATE_WINDOW);
   const n = judged.length;
-  const leanRight = judged.filter(x => (x.learnedLeanUpPct >= 50) === (x.winner === "UP")).length;
+  const leanRight = judged.filter(x => (leanOf(x) >= 50) === (x.winner === "UP")).length;
   const modelRight = judged.filter(x => (baseline === "target" ? x.targetDirection : x.direction) === x.winner).length;
   const leanPct = n ? leanRight / n : null, modelPct = n ? modelRight / n : null, low = wilsonLow(leanRight, n);
   const proven = n >= GATE_MIN && low > modelPct && low > 0.5;
@@ -634,7 +688,7 @@ function decide({ r, interval, direction, now, kalshi, tc, brain }) {
     const prior = modelPrior(r, interval, probe.minutesLeft);
     probe.histZ = brain && brain.available ? brain.z || 0 : 0;
     probe.modelPriorZ = prior.z;
-    const lean = leanUp(features(probe)), g = gate();
+    const lean = (S.slow && slowProof().inUse ? leanSlow : leanUp)(features(probe)), g = gate();
     const out = { ...none, gate: g, learnedLeanUpPct: r1(lean * 100) };
     out.kalshiCall = kalshiCallFrom(lean, tc);
     probe.learnedLeanUpPct = r1(lean * 100);
@@ -742,6 +796,7 @@ function learnOne(rec) {
   const y = rec.winner === "UP" ? 1 : 0;
   const f = features(rec);
   const err = leanUp(f) - y;
+  if (S.slow) learnSlow(rec);
   for (const [k, v] of Object.entries(f)) {
     const wk = S.weights[k] || 0;
     S.weights[k] = clamp(wk - LR * (err * v + L2 * wk), -3, 3);
@@ -860,6 +915,7 @@ let resolving = null;
 async function resolveDue() {
   if (resolving) return resolving;
   resolving = (async () => {
+    seedSlow();
     await measureGaps().catch(() => {});
     const flips = require("./kalshi-flips");
     let changed = false;
@@ -1036,6 +1092,7 @@ function report(limit = 10) {
     bestTime: bestTime(),
     priceMatch: priceGap(),
     paperLab: labReport(),
+    slowLearner: slowProof(),
     inputCheck: S.inputCheck || { status: "Waiting for its first run (it needs " + CHECK_MIN + " graded rounds)." },
     testLabCalls: tallyOf(S.records.filter(x => x.lab), "kalshiCallOutcome"),
     money: { allIn: moneyRecord("allIn"), kalshi: moneyRecord("kalshi") },
