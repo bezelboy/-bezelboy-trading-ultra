@@ -974,7 +974,7 @@ function studyAdd(r, now) {
 // seconds. When a Kalshi call is made it is told how those CHANGED over the last few minutes, and the learner finds
 // out from real results what that is worth (kalshi-learn.js; the weights start at 0).
 const watched = [];
-let watching = false, readFailed = false;
+let watching = false, readFailed = false, lastRead = 0;
 async function watchMarket(now = Date.now()) {
   if (watching) return;
   watching = true;
@@ -982,14 +982,15 @@ async function watchMarket(now = Date.now()) {
     const [c, ms] = await Promise.all([require("./crypto-feeds").getCompositePrice({ symbol: "BTC/USD" }).catch(() => null), blend.fetchSafe("BTC/USD", "15min")]);
     readFailed = !c;
     if (!c) return;
+    lastRead = Date.now();
     watched.push({ at: now, price: c.price, meter: ms ? ms.meter : null, volume: ms && ms.volume ? ms.volume.percentile : null });
     while (watched.length && now - watched[0].at > 20 * 60e3) watched.shift();
   } finally { watching = false; }
 }
 // The last real market reading, for the app's "studying" sign.
 function studyStatus() {
-  const x = readFailed ? null : watched[watched.length - 1];   // the newest reading failed: not studying, show nothing
-  return x ? { at: x.at, price: x.price, volatility: x.meter, volume: x.volume } : null;
+  const x = readFailed || Date.now() - lastRead > 10e3 ? null : watched[watched.length - 1];   // failed or stopped: not studying, show nothing
+  return x ? { at: lastRead, price: x.price, volatility: x.meter, volume: x.volume } : null;
 }
 // The reading closest to a moment (within 90 seconds), for reviewing a trade.
 function watchedAt(at) {
@@ -1045,7 +1046,9 @@ function registerLearner(app, deps) {
   startAutoKalshi(deps);
   const first = setTimeout(() => watchMarket().catch(() => {}), 5e3);   // first reading right after start
   if (first.unref) first.unref();
-  const watcher = setInterval(() => watchMarket().catch(() => {}), 45e3);
+  // Then again 3 seconds after each reading ends, without a break.
+  const study = () => watchMarket().catch(() => {}).then(() => { const next = setTimeout(study, 3e3); if (next.unref) next.unref(); });
+  const watcher = setTimeout(study, 8e3);
   if (watcher.unref) watcher.unref();
   // Auto-trading (kalshi-autotrade.js): off until Start is pressed. Its calls are recorded and learned from like the automatic ones.
   require("./kalshi-autotrade").register(app, { look: watchedAt, studied: studyStatus, makeCall: async () => {

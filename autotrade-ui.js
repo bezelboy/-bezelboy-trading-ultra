@@ -29,14 +29,16 @@
     <input id="atHigh" type="range" min="1" max="100" step="1" style="width:100%">
     <label for="atLow">Cash out when it drops to: <b id="atLowV"></b></label>
     <input id="atLow" type="range" min="1" max="100" step="1" style="width:100%">
+    <p><small id="atExitNote"></small></p>
+    <button id="atExits" class="primary" style="display:none"></button>
     <button id="atWait" class="primary">Wait for better price: …</button>
     <p><small id="atWaitNote"></small></p>
     <button id="atStart" class="primary">Start auto trading</button>
     <button id="atPause" class="primary">Pause</button>
-    <div id="atStudy" class="result" style="display:none">
+    <div id="atStudy" class="result" style="display:none;position:sticky;top:0;z-index:20;background:#151827;border:1px solid #3ddc84;padding:6px 10px;font-size:13px;line-height:1.35">
       <style>@keyframes atBlink{0%,80%,100%{opacity:.15}40%{opacity:1}} .atDots i{display:inline-block;width:10px;height:10px;margin-left:6px;border-radius:50%;background:#3ddc84;animation:atBlink 1.2s infinite} .atDots i:nth-child(2){animation-delay:.2s} .atDots i:nth-child(3){animation-delay:.4s}</style>
       <strong>📚 Studying the market<span class="atDots"><i></i><i></i><i></i></span></strong>
-      <p><small id="atStudyNote"></small></p>
+      <p style="margin:2px 0 0"><small id="atStudyNote"></small></p>
     </div>
     <div id="atTimer" class="result" style="display:none"></div>
     <div id="atNow" class="result"><strong>Current trade</strong><p>Loading…</p></div>
@@ -63,8 +65,11 @@
 
   const money = v => (v < 0 ? "-$" : "$") + Math.abs(v).toFixed(2);
   const signed = v => (v > 0 ? "+" : "") + money(v);
-  let chosen = null, verified = false;
+  let chosen = null, verified = false, active = null;
   const say = t => { $("atMsg").textContent = t; };
+  // For button taps: the message line is up by the PIN box, often off screen, so it also pops up.
+  const tell = t => { say(t); alert(t); };
+  const noPin = () => { if ($("atPin").value) return false; tell("Scroll up, type your auto-trade PIN, then tap this button again."); return true; };
   const names = { demo: "Demo (pretend money)", live: "Real money" };
   function mark() {
     $("atDemo").textContent = (chosen === "demo" ? "✓ " : "") + names.demo;
@@ -81,8 +86,31 @@
       ? `If its side is at ${near}% or higher (10 under your ${high}% cash out), it waits until it gets to ${near > 60 ? "60%" : "under " + near + "%"}.`
       : "It buys by the normal timing without waiting for a better price. It still never pays your cash-out number or more.";
   }
+  // The cash-out numbers the bot is really using, and a button when your sliders say something else.
+  let botExits = null;
+  function drawExits(high, low) {
+    if (typeof high === "number" && typeof low === "number") botExits = { high, low };
+    if (!botExits) return;
+    const h = +$("atHigh").value, l = +$("atLow").value, differs = h !== botExits.high || l !== botExits.low;
+    $("atExitNote").textContent = `The bot sells by itself at ${botExits.high}% or ${botExits.low}%.` + (differs ? " Your sliders are different: tap the button to use them." : "");
+    if ($("atExits").style) $("atExits").style.display = differs ? "" : "none";
+    $("atExits").textContent = `Change cash out to ${h}% / ${l}%`;
+  }
+  ["atHigh", "atLow"].forEach(id => $(id).addEventListener("input", () => drawExits()));
+  $("atExits").addEventListener("click", async () => {
+    if (noPin()) return;
+    const high = +$("atHigh").value, low = +$("atLow").value, sell = now && now.trade ? now.sellPct : null;
+    if (sell != null && (sell >= high || sell <= low) && !confirm(`Your side sells for ${sell}% right now, so ${high}% / ${low}% will SELL your trade immediately. Change it?`)) return;
+    const data = await call("exits", { exitHigh: high, exitLow: low });
+    if (!data) { alert("NOT changed. " + $("atMsg").textContent); return; }
+    if (now && now.auto) { now.auto.exitHigh = data.exitHigh; now.auto.exitLow = data.exitLow; }
+    drawExits(data.exitHigh, data.exitLow);
+    alert(`Cash out changed. It now sells at ${data.exitHigh}% or ${data.exitLow}%.`);
+    pullNow();
+  });
   function show(s) {
     drawWait(s.priceWait, s.exitHigh);
+    drawExits(s.exitHigh, s.exitLow);
     $("atMode").textContent = s.mode === "live" ? "REAL MONEY" : "PRACTICE";
     const r = s.record;
     const rows = s.recent.map(t => `<li>${e(new Date(t.at).toLocaleString())}: ${e(t.direction)} · ${e(money(t.cost + t.fee))} · ${t.status === "settled" ? (t.won ? "RIGHT " : "WRONG ") + e(money(t.pnl)) + (t.exit ? " · cashed out " + e(t.exit) : "") : e(t.status === "open" ? "open" : t.status === "unconfirmed" ? "not confirmed yet" : t.status)}${t.review ? `<br><small>${e(t.review)}</small>` : ""}</li>`).join("");
@@ -129,6 +157,8 @@
   }
   async function use() {
     const data = await call("mode", { mode: chosen });
+    if (data) active = chosen;
+    else if (verified) { chosen = active; mark(); }   // the switch was refused: don't leave the refused account ticked
     if (data) say(`✓ PIN accepted. Using ${names[chosen]}.` + (data.enabled ? " The bot is running." : " Press Start to trade."));
   }
   function pick(m) {
@@ -155,18 +185,17 @@
   }, 10000);
   $("atPin").addEventListener("input", () => { verified = false; say(""); });
   $("atWait").addEventListener("click", async () => {
-    if (!verified) { say("Type your PIN and press Enter first."); return; }
-    if (waitOn == null) return;
+    if (noPin() || waitOn == null) return;
     const data = await call("wait", { on: !waitOn });
-    if (data) say(`Wait for better price is now ${data.priceWait ? "ON" : "OFF"}.`);
+    if (data) say(`Wait for better price is now ${data.priceWait ? "ON" : "OFF"}.`); else alert($("atMsg").textContent);
   });
   $("atStart").addEventListener("click", async () => {
-    if (!chosen) { say("First pick Demo or Real money above."); return; }
-    if (!verified) { say("Type your PIN and press Enter first."); return; }
+    if (!chosen) { tell("First pick Demo or Real money above."); return; }
+    if (!verified) { tell("Type your PIN and press Enter first."); return; }
     const per = +$("atPer").value, lim = $("atNoLim").checked ? null : +$("atLim").value;
     if (chosen === "live" && !confirm(`REAL MONEY: $${per} per trade, one trade every 15-minute round, daily loss limit ${lim == null ? "NONE" : "$" + lim}. Start?`)) return;
     await call("start", { mode: chosen, perTrade: per, dailyLimit: lim, exitHigh: +$("atHigh").value, exitLow: +$("atLow").value }).then(data => {
-      if (!data) return;
+      if (!data) { alert($("atMsg").textContent); return; }
       const at = data.firstRoundAt ? new Date(data.firstRoundAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
       const text = `AUTO TRADING STARTED on ${names[chosen]}.` + (at ? ` It will not trade this round. Next round begins at ${at}; it studies for the first 2 minutes, then buys by minute 3 unless the price is too high.` : "");
       say("✅ " + text);
@@ -175,12 +204,12 @@
     });
   });
   $("atPause").addEventListener("click", async () => {
-    if (!verified) { say("Type your PIN and press Enter first."); return; }
+    if (noPin()) return;   // stopping only needs the PIN, not an account pick
     if (await call("pause")) {
-      say("Paused.");
       if (now && now.auto) now.auto.on = false;
       drawTimer(); pullNow();
-    }
+      tell("Paused. Auto trading is off.");
+    } else alert($("atMsg").textContent);
   });
   // The trade it is in now. New numbers about every second; the clock counts down every second.
   let now = null, skew = 0, asking = false, got = 0;
@@ -211,18 +240,18 @@
     box.innerHTML = `<strong>🟢 AUTO TRADING ON · ${a.mode === "live" ? "REAL MONEY" : "DEMO"}</strong>
       <p style="font-size:32px"><b>${clock(next - t)}</b><br><small>left in this round, then the next one starts</small></p><p>${e(line)}</p>`;
   }
-  // Blinks only while the server is really reading the market (one reading every 45 seconds).
+  // Shown only while the server is really reading the market (every few seconds). Any stop or lost connection hides it.
   function drawStudy() {
     const s = now && now.auto && now.auto.study, box = $("atStudy");
     const age = s ? Math.max(0, Math.round((Date.now() + skew - s.at) / 1000)) : null;
-    const on = age != null && age <= 100 && Date.now() - got <= 10e3;
+    const on = age != null && age <= 10 && Date.now() - got <= 4e3;
     if (box.style) box.style.display = on ? "" : "none";
     if (on) $("atStudyNote").textContent = `Last market reading ${age} seconds ago · Bitcoin ${usd(s.price)}${s.volatility == null ? "" : ` · volatility ${s.volatility}/100`}${s.volume == null ? "" : ` · volume ${s.volume}/100`} · keeps going with auto trading off or the app closed`;
   }
   function drawNow() {
     if (!now) return;
     drawStudy();
-    if (now.auto) drawWait(now.auto.priceWait, now.auto.exitHigh);
+    if (now.auto) { drawWait(now.auto.priceWait, now.auto.exitHigh); drawExits(now.auto.exitHigh, now.auto.exitLow); }
     drawTimer();
     cashButton();
     const t = now.trade;
@@ -235,11 +264,17 @@
     const pm = v => (v == null ? "—" : `<span style="color:${v > 0 ? "#3ddc84" : v < 0 ? "#ff6b6b" : "inherit"}">${v > 0 ? "+" : v < 0 ? "-" : ""}${e(usd(Math.abs(v)))}</span>`);
     const pp = v => (v == null ? "" : ` (${v > 0 ? "+" : ""}${e(v)}%)`);
     const y = now.money;
+    // Where you got in: the percent you paid, and Bitcoin at that moment.
+    const inPct = t.costPer * 100, inBtc = t.btcIn ?? t.btcAbout, inTarget = t.targetIn ?? target;
+    const move = now.sellPct == null ? null : +(now.sellPct - inPct).toFixed(1);
+    const entry = `<p style="font-size:20px">You got in at <b>${e(+inPct.toFixed(1))}%</b>${move == null ? "" : ` · now <b>${e(now.sellPct)}%</b> (${move === 0 ? "same" : Math.abs(move) + (move > 0 ? " higher" : " lower")})`}</p>
+      ${inBtc == null ? "" : `<p>Bitcoin when you got in: <b>${t.btcIn == null ? "about " : ""}${e(usd(inBtc))}</b>${inTarget == null ? "" : `<br>${e(usd(Math.abs(inBtc - inTarget)))} ${inBtc >= inTarget ? "above" : "below"} the target`}</p>`}`;
     const cash = y ? `<p style="font-size:24px"><b>${y.pnlNow == null ? "—" : (y.pnlNow > 0 ? "WINNING " : y.pnlNow < 0 ? "LOSING " : "EVEN ") + pm(y.pnlNow) + pp(y.pnlPct)}</b><br><small>on this trade right now, after fees</small></p>
       <p>You put in: <b>${$$(y.paid)}</b><br>Worth now if sold: <b>${$$(y.worth)}</b><br>If it wins: <b>${pm(y.ifWin)}</b> · If it loses: <b>${pm(y.ifLose)}</b></p>
       <p>Balance when you pressed Start: <b>${$$(y.startBalance)}</b><br>Cash now: <b>${$$(y.cash)}</b><br>Cash + this trade: <b>${$$(y.total)}</b><br>Since Start: <b>${pm(y.sinceStart)}${pp(y.sinceStartPct)}</b></p>` : "";
     $("atNow").innerHTML = `<strong>IN A TRADE: ${e(t.direction)} · ${t.mode === "live" ? "REAL MONEY" : "DEMO"}</strong>
       <p>${t.status === "unconfirmed" ? "Order not confirmed yet<br>" : ""}${e(t.count)} contract(s) at ${e((t.costPer * 100).toFixed(1))}¢ · paid ${e(usd(t.cost))} + ${e(usd(t.fee))} fee</p>
+      ${entry}
       ${cash}
       <p style="font-size:28px"><b>${left ? Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0") : "Time is up"}</b><br><small>Kalshi time left</small></p>
       <p>Kalshi target price: <b>${target == null ? "—" : e(usd(target))}</b><br>Bitcoin now: <b>${price == null ? "—" : e(usd(price))}${way("btc", price)}</b>${gap == null ? "" : `<br>${e(usd(Math.abs(gap)))} ${gap >= 0 ? "above" : "below"} the target`}</p>
@@ -250,7 +285,7 @@
   $("atCash").addEventListener("click", async () => {
     const t = now && now.trade;
     if (!t) return;
-    if (!verified) { say("Type your PIN and press Enter first."); alert("Type your PIN and press Enter first, then tap Cash out."); return; }
+    if (noPin()) return;
     const about = now.money && now.money.worth != null ? ` for about ${usd(now.money.worth)}` : "";
     if (!confirm(`Cash out your ${t.direction} trade (${t.mode === "live" ? "REAL MONEY" : "demo"}) now${about}?`)) return;
     say("Cashing out…");
