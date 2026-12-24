@@ -409,12 +409,14 @@ async function tick() {
     else if (t.holding) { t.holding = false; released = true; }   // the price is right now: go
     else if (Date.now() - t.askedAt < ASK_MS) return;
     // When the price it was waiting for arrives, a pick under 20 seconds old is used at once, so the price is not missed.
-    const recent = released && t.call && Date.now() - t.askedAt < 20e3;
+    const nowCost = t.call ? buyCost(t.call.direction, m) : null;
+    const recent = released && t.call && Date.now() - t.askedAt < 20e3 && nowCost != null && t.callCost != null && Math.abs(nowCost - t.callCost) <= 0.05;
     if (!recent) t.askedAt = Date.now();
     const call = recent ? t.call : await makeCall();
     if (tooLate(Date.parse(m.close_time) - Date.now())) { S.note = "Too late in this round. Waiting for the next one."; return; }
     if (!call || call.ticker !== m.ticker) { t.holding = false; S.note = "Waiting for the bot's call on this round."; return; }
     t.call = call;
+    if (!recent) t.callCost = buyCost(call.direction, m);
     if (elapsed >= FIRST_MS && !must && !(call.chancePct >= SURE_PCT)) { t.holding = false; S.note = `Call is ${call.direction} ${call.chancePct}%: not sure yet, trying again until minute 3.`; return; }
     t.holding = false;
     // The bot can take several seconds to make its call, so read the price again right before buying.
@@ -512,7 +514,8 @@ const publicMarket = (acct, ticker) => shared(`${acct}:${ticker}`, async () => {
 });
 const btcNow = () => shared("btc", () => require("./crypto-feeds").getCompositePrice({ symbol: "BTC/USD" }), 1900);
 const asPct = v => (Number(v) > 0 && Number(v) < 1 ? +(100 * Number(v)).toFixed(1) : null);
-const autoState = () => ({ priceWait: S.priceWait !== false, exitHigh: S.exitHigh, on: S.enabled, mode: mode(), firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null });
+let studied = () => null;
+const autoState = () => ({ study: studied(), priceWait: S.priceWait !== false, exitHigh: S.exitHigh, on: S.enabled, mode: mode(), firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null });
 async function liveView() {
   const open = S.trades.filter(t => (t.status === "open" || t.status === "unconfirmed") && Date.parse(t.closeTime) > Date.now());
   const t = open.filter(x => x.mode === mode()).pop() || open.pop();
@@ -548,6 +551,7 @@ const dollars = v => { const n = Number(v); return Number.isFinite(n) && n >= 1 
 function register(app, opts) {
   makeCall = opts.makeCall;
   look = opts.look || look;
+  studied = opts.studied || studied;
   const ready = async res => {
     if (!loaded) try { await load(); } catch (_) {}
     if (!loaded) res.status(503).json({ error: "Saved auto-trade record is not readable yet. Try again." });
@@ -577,6 +581,8 @@ function register(app, opts) {
       if (!S.enabled && Number.isFinite(n)) S.startBal = { ...(S.startBal || {}), [mode()]: cents(n) };
     }
     catch (e) { return res.status(400).json({ error: e.status === 429 ? "Kalshi is busy (too many requests). Wait a minute and tap Start again." : `Kalshi (${mode()}) did not accept the key: ${e.message}` }); }
+    // A new high cash-out number moves the "too high" line, so waits made under the old number are dropped.
+    if (high !== S.exitHigh) for (const t of Object.values(tried)) { delete t.high; delete t.waited; delete t.holding; }
     S.perTrade = per; S.dailyLimit = lim; S.exitHigh = high; S.exitLow = low;
     if (!S.enabled) S.startedAt = Date.now();   // changing numbers while running does not skip a round
     S.enabled = true; S.note = "Running."; save();

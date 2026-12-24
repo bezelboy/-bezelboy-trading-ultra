@@ -33,6 +33,11 @@
     <p><small id="atWaitNote"></small></p>
     <button id="atStart" class="primary">Start auto trading</button>
     <button id="atPause" class="primary">Pause</button>
+    <div id="atStudy" class="result" style="display:none">
+      <style>@keyframes atBlink{0%,80%,100%{opacity:.15}40%{opacity:1}} .atDots i{display:inline-block;width:10px;height:10px;margin-left:6px;border-radius:50%;background:#3ddc84;animation:atBlink 1.2s infinite} .atDots i:nth-child(2){animation-delay:.2s} .atDots i:nth-child(3){animation-delay:.4s}</style>
+      <strong>📚 Studying the market<span class="atDots"><i></i><i></i><i></i></span></strong>
+      <p><small id="atStudyNote"></small></p>
+    </div>
     <div id="atTimer" class="result" style="display:none"></div>
     <div id="atNow" class="result"><strong>Current trade</strong><p>Loading…</p></div>
     <button id="atCash" class="primary" style="display:none">Cash out now</button>
@@ -206,8 +211,17 @@
     box.innerHTML = `<strong>🟢 AUTO TRADING ON · ${a.mode === "live" ? "REAL MONEY" : "DEMO"}</strong>
       <p style="font-size:32px"><b>${clock(next - t)}</b><br><small>left in this round, then the next one starts</small></p><p>${e(line)}</p>`;
   }
+  // Blinks only while the server is really reading the market (one reading every 45 seconds).
+  function drawStudy() {
+    const s = now && now.auto && now.auto.study, box = $("atStudy");
+    const age = s ? Math.max(0, Math.round((Date.now() + skew - s.at) / 1000)) : null;
+    const on = age != null && age <= 100 && Date.now() - got <= 10e3;
+    if (box.style) box.style.display = on ? "" : "none";
+    if (on) $("atStudyNote").textContent = `Last market reading ${age} seconds ago · Bitcoin ${usd(s.price)}${s.volatility == null ? "" : ` · volatility ${s.volatility}/100`}${s.volume == null ? "" : ` · volume ${s.volume}/100`} · keeps going with auto trading off or the app closed`;
+  }
   function drawNow() {
     if (!now) return;
+    drawStudy();
     if (now.auto) drawWait(now.auto.priceWait, now.auto.exitHigh);
     drawTimer();
     cashButton();

@@ -134,11 +134,16 @@ function saveHistory() {
 async function resolveOutcomes() {
   const now = Date.now();
   for (const sig of history) {
-    if (sig.outcome || now < sig.expiresAt + INTERVALS[sig.interval]) continue;
+    if (sig.outcome || now < sig.expiresAt + 120e3) continue;
     try {
-      const candles = await getCandles(sig.symbol, sig.interval);
-      const exit = candles.find(c => c.t >= sig.expiresAt);
+      // The price AT expiry, from 1-minute candles. A longer history is asked for only if the signal is older than these.
+      let candles = await getCandles(sig.symbol, "1min", 1000, 60e3);
+      if (!candles.length || candles[0].t > sig.expiresAt) candles = await getCandles(sig.symbol, "1min", 5000, 120e3);
+      if (!candles.length) continue;                                             // nothing came back: try again later
+      if (candles[0].t > sig.expiresAt) { sig.outcome = "VOID"; continue; }      // too old to check: not scored
+      const exit = candles.find(c => c.t >= sig.expiresAt - 30e3);
       if (!exit) continue;
+      if (exit.t - sig.expiresAt > 5 * 60e3) { sig.outcome = "VOID"; continue; } // market was closed
       sig.exitPrice = exit.o;
       if (exit.o === sig.entryPrice) sig.outcome = "DRAW";
       else sig.outcome = (sig.direction === "BUY") === (exit.o > sig.entryPrice) ? "WIN" : "LOSS";

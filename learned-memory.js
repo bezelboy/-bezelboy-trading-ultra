@@ -173,7 +173,7 @@ const bandOf = pct => (pct < 35 ? "under 35%" : pct < 45 ? "35-45%" : pct < 55 ?
 // Learns from every finished (WIN / LOSS) prediction in the list that it has not learned from yet.
 // Returns how many it learned from. The caller should save the list afterwards (entries get learned = true).
 function learnResolved(list) {
-  if (isOff()) return 0;
+  if (isOff() || !remoteLoaded) return 0;   // not before the saved memory is back, or the lesson would be overwritten
   const seen = new Set(mem.learnedIds);
   let count = 0;
   for (const p of list) {

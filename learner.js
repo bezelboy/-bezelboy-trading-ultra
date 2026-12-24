@@ -562,7 +562,8 @@ async function resolveDue(deps, force) {
       if (!c.length || c[0].t > oldest) c = await deps.getCandles(symbol, "1min", 5000, 120e3);
     } catch (_) { continue; }
     for (const p of mine) {
-      if (!c.length || c[0].t > p.resolvesAt) { p.outcome = "VOID"; continue; }   // too old to check
+      if (!c.length) continue;                                                   // nothing came back: try again later
+      if (c[0].t > p.resolvesAt) { p.outcome = "VOID"; continue; }                // too old to check
       const ex = c.find(x => x.t >= p.resolvesAt - 30e3);          // nearest minute, at most 30 s off
       if (!ex) continue;                                                         // not available yet
       if (ex.t - p.resolvesAt > 5 * 60e3) { p.outcome = "VOID"; continue; }      // market was closed
@@ -973,16 +974,22 @@ function studyAdd(r, now) {
 // seconds. When a Kalshi call is made it is told how those CHANGED over the last few minutes, and the learner finds
 // out from real results what that is worth (kalshi-learn.js; the weights start at 0).
 const watched = [];
-let watching = false;
+let watching = false, readFailed = false;
 async function watchMarket(now = Date.now()) {
   if (watching) return;
   watching = true;
   try {
     const [c, ms] = await Promise.all([require("./crypto-feeds").getCompositePrice({ symbol: "BTC/USD" }).catch(() => null), blend.fetchSafe("BTC/USD", "15min")]);
+    readFailed = !c;
     if (!c) return;
     watched.push({ at: now, price: c.price, meter: ms ? ms.meter : null, volume: ms && ms.volume ? ms.volume.percentile : null });
     while (watched.length && now - watched[0].at > 20 * 60e3) watched.shift();
   } finally { watching = false; }
+}
+// The last real market reading, for the app's "studying" sign.
+function studyStatus() {
+  const x = readFailed ? null : watched[watched.length - 1];   // the newest reading failed: not studying, show nothing
+  return x ? { at: x.at, price: x.price, volatility: x.meter, volume: x.volume } : null;
 }
 // The reading closest to a moment (within 90 seconds), for reviewing a trade.
 function watchedAt(at) {
@@ -1036,10 +1043,12 @@ function startAutoKalshi(deps) {
 function registerLearner(app, deps) {
   loadRemoteLog();
   startAutoKalshi(deps);
+  const first = setTimeout(() => watchMarket().catch(() => {}), 5e3);   // first reading right after start
+  if (first.unref) first.unref();
   const watcher = setInterval(() => watchMarket().catch(() => {}), 45e3);
   if (watcher.unref) watcher.unref();
   // Auto-trading (kalshi-autotrade.js): off until Start is pressed. Its calls are recorded and learned from like the automatic ones.
-  require("./kalshi-autotrade").register(app, { look: watchedAt, makeCall: async () => {
+  require("./kalshi-autotrade").register(app, { look: watchedAt, studied: studyStatus, makeCall: async () => {
     const r = await predictLive(deps, "BTC/USD", "15min", { auto: true });
     if (r.stale) return null;
     const kalshi = await kalshiFor("BTC/USD");
@@ -1047,6 +1056,9 @@ function registerLearner(app, deps) {
     const c = kalshi && kalshi.call;
     return c && kalshi.live ? { ticker: kalshi.live.ticker, direction: c.direction, chancePct: c.chancePct } : null;
   } });
+  // Grades and learns from finished predictions every minute by itself, with the app closed and auto trading off.
+  const grader = setInterval(() => { if (deps.apiKey) resolveDue(deps).catch(() => {}); }, 60e3);
+  if (grader.unref) grader.unref();
   memory.init();
   kctx.init();
   upgrades.init();

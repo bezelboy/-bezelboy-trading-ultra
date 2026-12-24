@@ -493,6 +493,9 @@ function record({ r, interval, direction, now, kalshi, finalDirection, decidedBy
     // so a round is never learned from over and over.
     const old = trader ? S.records.findIndex(x => x.trader && x.ticker === L.ticker && !x.winner) : -1;
     const dup = trader ? null : S.records.find(x => !x.trader && x.ticker === L.ticker && x.interval === interval && !!x.auto === !!auto && now - x.askedAt < 60e3);
+    // In the last 2 minutes the answer is nearly decided, so a late re-check is not saved: it would make the record and
+    // the learning look better than they are. The round keeps its last pick from before that.
+    if (trader && Date.parse(L.closeTime) - now < 120e3) return old >= 0 ? S.records[old] : null;
     const rec = dup || {
       id: now, askedAt: now, interval, direction, auto: !!auto,
       ticker: L.ticker, closeTime: L.closeTime, kalshiTarget: L.target,
