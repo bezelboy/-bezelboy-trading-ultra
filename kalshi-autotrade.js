@@ -68,10 +68,17 @@ function creds(acct) {
   if (acct === envMode() || (acct === "live" && hasDemo)) return { id: e.KALSHI_KEY_ID, pem: e.KALSHI_PRIVATE_KEY };
   return {};
 }
-function privateKey(acct = mode()) {
-  const pem = String(creds(acct).pem || "").replace(/\\n/g, "\n").trim();
-  return crypto.createPrivateKey(pem);
+function parseKey(text) {
+  const raw = String(text || "").replace(/\\n/g, "\n").trim().replace(/^["']+|["']+$/g, "");
+  try { return crypto.createPrivateKey(raw); } catch (_) {}
+  const body = raw.replace(/-+\s*(BEGIN|END)[A-Z0-9 ]*?KEY\s*-+/gi, "").replace(/[^A-Za-z0-9+/=]/g, "");
+  const der = Buffer.from(body, "base64");
+  for (const type of ["pkcs8", "pkcs1"]) {
+    try { return crypto.createPrivateKey({ key: der, format: "der", type }); } catch (_) {}
+  }
+  throw new Error("The private key on Render could not be read. Paste the whole key again, BEGIN and END lines too.");
 }
+function privateKey(acct = mode()) { return parseKey(creds(acct).pem); }
 function missing() {
   const m = [];
   if (String(process.env.AUTOTRADE_PIN || "").length < 6) m.push("AUTOTRADE_PIN (6+ characters)");
@@ -376,9 +383,12 @@ function register(app, opts) {
   };
   load().catch(() => {});
   app.get("/api/autotrade/info", async (req, res) => { if (!(await ready(res))) return; res.json({ mode: mode(), missing: missing() }); });
+  // Balances and records can be seen without the PIN (owner's choice). Trading and switching still need it.
+  app.get("/api/autotrade/view", async (req, res) => { if (!(await ready(res))) return; res.json(await status()); });
   app.post("/api/autotrade/status", async (req, res) => { if (!pinOk(req, res) || !(await ready(res))) return; res.json(await status()); });
   app.post("/api/autotrade/start", async (req, res) => {
     if (!pinOk(req, res) || !(await ready(res))) return;
+    if (req.body.mode && req.body.mode !== mode()) return res.status(400).json({ error: "The bot is on the other account. Tap your account choice again." });
     if (mode() === "live" && req.body.mode !== "live") return res.status(400).json({ error: "The bot is set to REAL money. Tap Start again to confirm." });
     const need = missing();
     if (need.length) return res.status(400).json({ error: "Missing on Render: " + need.join(", ") });
