@@ -33,6 +33,11 @@
     <button id="atExits" class="primary" style="display:none"></button>
     <button id="atWait" class="primary">Wait for better price: …</button>
     <p><small id="atWaitNote"></small></p>
+    <label for="atBuy">Buy in early at: <b id="atBuyV"></b> or lower</label>
+    <input id="atBuy" type="range" min="1" max="99" step="1" style="width:100%">
+    <button id="atBuyOn" class="primary">Buy-in price: …</button>
+    <p><small id="atBuyNote"></small></p>
+    <button id="atBuySet" class="primary" style="display:none"></button>
     <button id="atStart" class="primary">Start auto trading</button>
     <button id="atPause" class="primary">Pause</button>
     <div id="atStudy" class="result" style="display:none;position:sticky;top:0;z-index:20;background:#151827;border:1px solid #3ddc84;padding:6px 10px;font-size:13px;line-height:1.35">
@@ -108,7 +113,36 @@
     alert(`Cash out changed. It now sells at ${data.exitHigh}% or ${data.exitLow}%.`);
     pullNow();
   });
+  // Your buy-in price. The setting lives on the server, so it holds while the app is closed.
+  let botBuy = null;
+  $("atBuy").value = get("atBuy") || 45;
+  function drawBuy(on, pct) {
+    if (typeof on === "boolean" && typeof pct === "number") botBuy = { on, pct };
+    const v = +$("atBuy").value;
+    $("atBuyV").textContent = v + "%";
+    if (!botBuy) return;
+    $("atBuyOn").textContent = `Buy-in price: ${botBuy.on ? "🟢 ON at " + botBuy.pct + "%" : "🔴 OFF"}`;
+    $("atBuyNote").textContent = botBuy.on
+      ? `Even in the first 2 minutes it buys its own pick at ${botBuy.pct}% or lower, once it is at least 60% sure of that side. If the price never gets there, the normal rules apply.`
+      : "Off: it never buys in the first 2 minutes.";
+    const differs = botBuy.on && v !== botBuy.pct;
+    if ($("atBuySet").style) $("atBuySet").style.display = differs ? "" : "none";
+    $("atBuySet").textContent = `Change buy-in to ${v}%`;
+  }
+  async function sendBuy(on) {
+    if (noPin() || !botBuy) return;
+    const data = await call("buyin", { on, pct: +$("atBuy").value });
+    if (!data) { alert("NOT changed. " + $("atMsg").textContent); return; }
+    if (now && now.auto) { now.auto.buyInOn = data.buyInOn; now.auto.buyInPct = data.buyInPct; }
+    drawBuy(data.buyInOn, data.buyInPct);
+    alert(data.buyInOn ? `Buy-in price is ON at ${data.buyInPct}%.` : "Buy-in price is OFF.");
+    pullNow();
+  }
+  $("atBuy").addEventListener("input", () => { put("atBuy", $("atBuy").value); drawBuy(); });
+  $("atBuyOn").addEventListener("click", () => sendBuy(!(botBuy && botBuy.on)));
+  $("atBuySet").addEventListener("click", () => sendBuy(true));
   function show(s) {
+    drawBuy(s.buyInOn, s.buyInPct);
     drawWait(s.priceWait, s.exitHigh);
     drawExits(s.exitHigh, s.exitLow);
     $("atMode").textContent = s.mode === "live" ? "REAL MONEY" : "PRACTICE";
@@ -197,7 +231,7 @@
     await call("start", { mode: chosen, perTrade: per, dailyLimit: lim, exitHigh: +$("atHigh").value, exitLow: +$("atLow").value }).then(data => {
       if (!data) { alert($("atMsg").textContent); return; }
       const at = data.firstRoundAt ? new Date(data.firstRoundAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
-      const text = `AUTO TRADING STARTED on ${names[chosen]}.` + (at ? ` It will not trade this round. Next round begins at ${at}; it studies for the first 2 minutes, then buys by minute 3 unless the price is too high.` : "");
+      const text = `AUTO TRADING STARTED on ${names[chosen]}.` + (at ? ` It will not trade this round. Next round begins at ${at}; it studies for the first 2 minutes, then buys by minute 3 unless the price is too high.` + (botBuy && botBuy.on ? ` Buy-in price is ON: it can buy in the first 2 minutes at ${botBuy.pct}% or lower.` : "") + `` : "");
       say("✅ " + text);
       alert("✅ " + text);
       pullNow();
@@ -232,9 +266,9 @@
     const R = 15 * 60e3, t = Date.now() + skew, start = Math.floor(t / R) * R, next = start + R;
     const clock = ms => { const s = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
     let line;
-    if (a.firstRoundAt && t < a.firstRoundAt) line = "Waiting for the next round. It studies the first 2 minutes, then buys.";
+    if (a.firstRoundAt && t < a.firstRoundAt) line = a.buyInOn ? `Waiting for the next round. It can buy early at ${a.buyInPct}% or lower.` : "Waiting for the next round. It studies the first 2 minutes, then buys.";
     else if (now.trade) line = "In a trade now.";
-    else if (t - start < 2 * 60e3) line = `STUDYING: no buying yet. Earliest buy in ${clock(start + 2 * 60e3 - t)}.`;
+    else if (t - start < 2 * 60e3) line = a.buyInOn ? `STUDYING: buys early only if its pick is ${a.buyInPct}% or lower. Normal buying starts in ${clock(start + 2 * 60e3 - t)}.` : `STUDYING: no buying yet. Earliest buy in ${clock(start + 2 * 60e3 - t)}.`;
     else if (t - start < 3 * 60e3) line = `DECIDING: buys its pick by ${clock(start + 3 * 60e3 - t)} from now, unless the price is too high.`;
     else line = "No open trade this round. The RUNNING box says why.";
     box.innerHTML = `<strong>🟢 AUTO TRADING ON · ${a.mode === "live" ? "REAL MONEY" : "DEMO"}</strong>
@@ -251,7 +285,7 @@
   function drawNow() {
     if (!now) return;
     drawStudy();
-    if (now.auto) { drawWait(now.auto.priceWait, now.auto.exitHigh); drawExits(now.auto.exitHigh, now.auto.exitLow); }
+    if (now.auto) { drawWait(now.auto.priceWait, now.auto.exitHigh); drawExits(now.auto.exitHigh, now.auto.exitLow); drawBuy(now.auto.buyInOn, now.auto.buyInPct); }
     drawTimer();
     cashButton();
     const t = now.trade;

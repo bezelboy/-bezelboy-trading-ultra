@@ -21,13 +21,15 @@ const path = require("path");
 const HOSTS = { demo: "https://external-api.demo.kalshi.co", live: "https://external-api.kalshi.com" };
 const API = "/trade-api/v2", SERIES = "KXBTC15M", ROUND_MS = 15 * 60e3;
 const SURE_PCT = 60, MUST_MS = 3 * 60e3, LAST_MS = 2 * 60e3;
+// Your buy-in price: true when it is switched on and this price is at or under the number you picked.
+const atBuyIn = pctNow => S.buyInOn === true && pctNow <= S.buyInPct + 1e-9 && pctNow < S.exitHigh;
 const NEAR_PTS = 10, ENTER_PCT = 60, FIRST_MS = 2 * 60e3, ASK_MS = 15e3, HOLD_ASK_MS = 15e3;
 const UP_URL = process.env.UPSTASH_REDIS_REST_URL, UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN, UP_KEY = "bezelboy_autotrade";
 const FILE = path.join(__dirname, "kalshi-autotrade.json");
 
 const envMode = () => (String(process.env.KALSHI_TRADE_MODE || "").trim().toLowerCase() === "live" ? "live" : "demo");
 const blankTotals = () => ({ tested: 0, right: 0, wrong: 0, staked: 0, fees: 0, pnl: 0, cashedHigh: 0, cashedLow: 0 });
-let S = { enabled: false, mode: envMode(), chosen: null, envSeen: null, perTrade: 1, dailyLimit: 1, exitHigh: 100, exitLow: 1, priceWait: true, note: "Not started.", trades: [], totals: { demo: blankTotals(), live: blankTotals() } };
+let S = { enabled: false, mode: envMode(), chosen: null, envSeen: null, perTrade: 1, dailyLimit: 1, exitHigh: 100, exitLow: 1, priceWait: true, buyInOn: false, buyInPct: 45, note: "Not started.", trades: [], totals: { demo: blankTotals(), live: blankTotals() } };
 let loaded = false, busy = false, makeCall = null, look = () => null;
 // The account the bot trades: the one picked in the app, otherwise the Render variable.
 const mode = () => S.chosen || envMode();
@@ -308,7 +310,11 @@ function priceWait(t, direction, m) {
   const at = `${direction} is at ${pctNow.toFixed(1)}%`;
   t.high = t.high || {};
   if (pctNow >= near) { t.high[direction] = true; t.waited = true; }
-  if (elapsed < FIRST_MS) return `First 2 minutes: studying, no buying. ${at}.`;
+  if (elapsed < FIRST_MS) {
+    if (atBuyIn(pctNow)) return null;
+    return S.buyInOn ? `First 2 minutes: studying. It buys early only if ${direction} gets to ${S.buyInPct}% or lower. ${at}.`
+      : `First 2 minutes: studying, no buying. ${at}.`;
+  }
   // Switched off in the app: no waiting for a better price. It still never pays your cash-out number or more.
   if (S.priceWait === false) return pctNow >= S.exitHigh - 1e-9 ? `${at}, not under your ${S.exitHigh}% cash-out number, so it is not buying.` : null;
   if (t.high[direction]) {
@@ -435,6 +441,11 @@ async function tick() {
     t.call = call;
     if (!recent) t.callCost = buyCost(call.direction, m);
     if (elapsed >= FIRST_MS && !must && !(call.chancePct >= SURE_PCT)) { t.holding = false; S.note = `Call is ${call.direction} ${call.chancePct}%: not sure yet, trying again until minute 3.`; return; }
+    // Early buy at your price: only if the bot really believes in that side.
+    const early = buyCost(call.direction, m);
+    if (elapsed < FIRST_MS && early != null && atBuyIn(+(early * 100).toFixed(2)) && !(call.chancePct >= SURE_PCT)) {
+      t.holding = false; S.note = `${call.direction} is at your buy-in price, but the bot is only ${call.chancePct}% sure, so it is not buying early.`; return;
+    }
     t.holding = false;
     // The bot can take several seconds to make its call, so read the price again right before buying.
     const fresh = (await kalshi("GET", `/markets/${m.ticker}`)).market;
@@ -507,7 +518,7 @@ async function status() {
   const T = S.totals[mode()], mine = S.trades.filter(t => t.mode === mode());
   return {
     firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null,
-    accounts: money, mode: mode(), enabled: S.enabled, priceWait: S.priceWait !== false, perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
+    accounts: money, mode: mode(), enabled: S.enabled, priceWait: S.priceWait !== false, buyInOn: S.buyInOn === true, buyInPct: S.buyInPct, perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
     today: today(), record: { ...T, rightPct: T.tested ? +(100 * T.right / T.tested).toFixed(1) : null, wrongPct: T.tested ? +(100 * T.wrong / T.tested).toFixed(1) : null },
     waiting: mine.filter(t => t.status === "open" || t.status === "unconfirmed").length,
     recent: mine.slice(-10).reverse()
@@ -532,7 +543,7 @@ const publicMarket = (acct, ticker) => shared(`${acct}:${ticker}`, async () => {
 const btcNow = () => shared("btc", () => require("./crypto-feeds").getCompositePrice({ symbol: "BTC/USD" }), 1900);
 const asPct = v => (Number(v) > 0 && Number(v) < 1 ? +(100 * Number(v)).toFixed(1) : null);
 let studied = () => null;
-const autoState = () => ({ study: studied(), priceWait: S.priceWait !== false, exitHigh: S.exitHigh, exitLow: S.exitLow, on: S.enabled, mode: mode(), firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null });
+const autoState = () => ({ study: studied(), buyInOn: S.buyInOn === true, buyInPct: S.buyInPct, priceWait: S.priceWait !== false, exitHigh: S.exitHigh, exitLow: S.exitLow, on: S.enabled, mode: mode(), firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null });
 async function liveView() {
   const open = S.trades.filter(t => (t.status === "open" || t.status === "unconfirmed") && Date.parse(t.closeTime) > Date.now());
   const t = open.filter(x => x.mode === mode()).pop() || open.pop();
@@ -658,6 +669,14 @@ function register(app, opts) {
     if (!pinOk(req, res) || !(await ready(res))) return;
     if (typeof req.body.on !== "boolean") return res.status(400).json({ error: "Pick on or off." });
     S.priceWait = req.body.on; await save();
+    res.json(await status());
+  });
+  // Your buy-in price: on or off, and the percent. Changes only that: nothing is started, paused or sold.
+  app.post("/api/autotrade/buyin", async (req, res) => {
+    if (!pinOk(req, res) || !(await ready(res))) return;
+    const pct = Number(req.body.pct);
+    if (typeof req.body.on !== "boolean" || !(pct >= 1 && pct <= 99)) return res.status(400).json({ error: "Pick on or off, and a buy-in price from 1% to 99%." });
+    S.buyInOn = req.body.on; S.buyInPct = pct; await save();
     res.json(await status());
   });
   app.post("/api/autotrade/pause", async (req, res) => {
