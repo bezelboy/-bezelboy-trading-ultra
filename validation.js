@@ -39,17 +39,20 @@ try { const j = JSON.parse(fs.readFileSync(FILE, "utf8")); if (j && j.markets) s
 function persist() {
   try { fs.writeFileSync(FILE, JSON.stringify(state)); } catch (_) {}
   if (!UP_URL || !UP_TOKEN) return;
-  require("./store").later("guard", () => require("./store").put(UP_KEY, JSON.stringify(state)), 60e3);
+  // never write over the saved list before it has been read
+  require("./store").later("guard", () => (loaded ? require("./store").put(UP_KEY, JSON.stringify(state)) : false), 60e3);
 }
+let loaded = false;
 async function init() {
-  if (!UP_URL || !UP_TOKEN) return;
+  if (!UP_URL || !UP_TOKEN || loaded) return;
   try {
     const saved = await require("./store").get(UP_KEY);
     if (saved != null) {
       const remote = JSON.parse(saved);
       if (remote && remote.markets) for (const k of Object.keys(remote.markets)) if (!state.markets[k]) state.markets[k] = remote.markets[k];
     }
-  } catch (_) {}
+    loaded = true;
+  } catch (_) { const t = setTimeout(init, 30e3); if (t.unref) t.unref(); }
 }
 function register(key) { if (!state.markets[key]) { state.markets[key] = Date.now(); persist(); } return marketsTested(); }
 const marketsTested = () => Math.max(1, Math.min(Object.keys(state.markets).length, 200));

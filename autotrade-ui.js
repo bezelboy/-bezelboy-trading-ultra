@@ -11,6 +11,7 @@
   const field = "width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:1px solid var(--line);background:#12131c;color:inherit;font-size:16px";
   el.innerHTML = `
     <div class="section-head"><h3>Auto trade · Kalshi BTC 15 min</h3><span class="muted" id="atMode"></span></div>
+    <div id="atKalshi" class="result" style="position:sticky;top:0;z-index:21;background:#151827;border:1px solid #e9b85c;padding:6px 10px;line-height:1.4;margin-top:0"><strong>Kalshi now</strong><p style="margin:2px 0 0">Loading…</p></div>
     <label><b>Which account do you want to use?</b></label>
     <button id="atDemo" class="primary">Demo (pretend money)</button>
     <button id="atLive" class="primary">Real money</button>
@@ -59,7 +60,7 @@
     </div>
     <div id="atTimer" class="result" style="display:none"></div>
     <div id="atNow" class="result"><strong>Current trade</strong><p>Loading…</p></div>
-    <button id="atCash" class="primary" style="display:none">Cash out now</button>
+    <button id="atCash" class="primary">Cash out now</button>
     <div id="atOut" class="result" aria-live="polite"><strong>Auto trading</strong><p>Loading balances…</p></div>`;
   anchor.after(el);
   const $ = id => document.getElementById(id);
@@ -322,8 +323,8 @@
   const pc = v => (v == null ? "—" : v + "%");
   const cashButton = () => {
     const open = now && now.trade && (now.trade.status === "open" || now.trade.status === "unconfirmed") && Date.now() - got <= 10e3;
-    if ($("atCash").style) $("atCash").style.display = open ? "" : "none";
-    $("atCash").textContent = "Cash out now" + (open && now.money && now.money.worth != null ? ` (about ${usd(now.money.worth)})` : "");
+    // Always on screen. With nothing to sell it says so.
+    $("atCash").textContent = "Cash out now" + (open ? (now.money && now.money.worth != null ? ` (about ${usd(now.money.worth)})` : "") : now && now.trade ? "" : " (no open trade)");
   };
   // Countdown while auto trading is on. Kalshi's 15-minute rounds start on :00, :15, :30 and :45.
   function drawTimer() {
@@ -351,7 +352,22 @@
     if (box.style) box.style.display = on ? "" : "none";
     if (on) $("atStudyNote").textContent = `Last market reading ${age} seconds ago · Bitcoin ${usd(s.price)}${s.volatility == null ? "" : ` · volatility ${s.volatility}/100`}${s.volume == null ? "" : ` · volume ${s.volume}/100`} · keeps going with auto trading off or the app closed`;
   }
+  // Kalshi's running round: target, both sides and time left. Always on screen, trading on or off.
+  function drawKalshi() {
+    const box = $("atKalshi"), head = "<b>KALSHI NOW</b>", line = t => `${head}<p style="margin:2px 0 0">${t}</p>`;
+    if (!now || Date.now() - got > 5e3) { box.innerHTML = line("Lost the live connection. Trying again…"); return; }
+    const r = now.round, t = Date.now() + skew, left = r ? Math.ceil((Date.parse(r.closeTime) - t) / 1000) : 0;
+    if (!r || left <= 0) { box.innerHTML = line("Waiting for Kalshi to open the next round…"); return; }
+    const age = Math.max(0, Math.round((t - r.readAt) / 1000)), price = now.btc ? now.btc.price : null;
+    const target = r.target == null ? null : Number(r.target), gap = target != null && price != null ? price - target : null;
+    box.innerHTML = `${head} · ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left${age > 3 ? ` · read ${age} s ago` : ""}
+      <p style="margin:2px 0 0">Target price: <b>${target == null ? "not posted yet" : e(usd(target))}</b></p>
+      <p style="margin:0;font-size:22px">UP <b>${e(pc(r.upPct))}${way("kup", r.upPct)}</b> · DOWN <b>${e(pc(r.downPct))}${way("kdown", r.downPct)}</b></p>
+      <p style="margin:0"><small>${price == null ? "Bitcoin price not available" : `Bitcoin ${e(usd(price))}${gap == null ? "" : ` · ${e(usd(Math.abs(gap)))} ${gap >= 0 ? "above" : "below"} the target`}`}</small></p>`;
+  }
   function drawNow() {
+    drawKalshi();
+    if ($("atStudy").style) $("atStudy").style.top = ($("atKalshi").offsetHeight || 0) + "px";   // the study sign sits under it, not over it
     if (!now) return;
     drawStudy();
     if (now.auto) { drawWait(now.auto.priceWait, now.auto.exitHigh); drawExits(now.auto.exitHigh, now.auto.exitLow); drawBuy(now.auto.buyInOn, now.auto.buyInPct); drawSkip(now.auto); }
@@ -386,9 +402,11 @@
       <p><small>Bitcoin is the average of exchange prices, so it can differ a little from Kalshi's own price.${t.mode === "demo" ? " Demo cash-outs use the demo market's sell price." : ""}</small></p>`;
   }
   $("atCash").addEventListener("click", async () => {
-    const t = now && now.trade;
-    if (!t) return;
     if (noPin()) return;
+    const live = () => now && now.trade && (now.trade.status === "open" || now.trade.status === "unconfirmed");
+    if (!live()) await pullNow();          // nothing to sell on screen: look again first
+    const t = now && now.trade;
+    if (!live()) { alert(now ? "You are not in a trade right now, so there is nothing to cash out." : "Could not read your trade. Check your signal and tap Cash out again."); return; }
     const about = now.money && now.money.worth != null ? ` for about ${usd(now.money.worth)}` : "";
     if (!confirm(`Cash out your ${t.direction} trade (${t.mode === "live" ? "REAL MONEY" : "demo"}) now${about}?`)) return;
     say("Cashing out…");

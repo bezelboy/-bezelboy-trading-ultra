@@ -79,12 +79,13 @@ function save(changedIndex) {
   try { fs.writeFileSync(FILE, JSON.stringify(S)); } catch (_) {}
   if (!UP_URL || !UP_TOKEN || !remoteLoaded) return;
   store.later("learning", async () => {
-    const { records, ...meta } = S;
+    // Only as many predictions as these blocks are sure to hold: one saved while this is running waits for the next save.
+    const { records, ...meta } = S, count = records.length;
     for (const c of [...dirtyChunks]) {
       dirtyChunks.delete(c);
       if (!(await store.put(`${KEY}_records_${c}`, JSON.stringify(records.slice(c * CHUNK, (c + 1) * CHUNK))))) { dirtyChunks.add(c); return false; }
     }
-    return store.put(KEY + "_meta", JSON.stringify({ ...meta, recordCount: records.length }));
+    return store.put(KEY + "_meta", JSON.stringify({ ...meta, recordCount: count }));
   }, 120e3);
 }
 async function init() {

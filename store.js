@@ -5,7 +5,7 @@
 //  - large values are compressed, which keeps storage and bandwidth small.
 const zlib = require("zlib");
 const URL_ = () => process.env.UPSTASH_REDIS_REST_URL, TOKEN = () => process.env.UPSTASH_REDIS_REST_TOKEN;
-const BIG = 20000, RETRY_MS = 60e3, FIRST_MS = 2000;
+const BIG = 20000, RETRY_MS = 60e3, TIMEOUT = 20e3, FIRST_MS = 2000;
 const stats = { commands: 0, bytes: 0, failed: 0, lastOkAt: null, lastError: null, lastErrorAt: null, sizes: {} };
 const jobs = new Map();                                  // name -> { run, every, timer, last, pending, running }
 let slow = 1;                                            // the health check raises this when a monthly limit is getting close
@@ -21,7 +21,7 @@ async function put(key, text) {
   const body = pack(text);
   stats.commands++; stats.bytes += body.length;
   try {
-    const r = await fetch(`${URL_()}/set/${key}`, { method: "POST", headers: { Authorization: `Bearer ${TOKEN()}` }, body });
+    const r = await fetch(`${URL_()}/set/${key}`, { method: "POST", headers: { Authorization: `Bearer ${TOKEN()}` }, body, signal: AbortSignal.timeout(TIMEOUT) });
     let j = null; try { j = await r.json(); } catch (_) {}
     if (!r.ok || (j && j.error)) return failed((j && j.error) || "storage answered " + r.status);
     stats.lastOkAt = Date.now(); stats.sizes[key] = body.length;
@@ -31,7 +31,7 @@ async function put(key, text) {
 // One read: the saved text, or null if nothing was saved. Throws if it could not be read.
 async function get(key) {
   stats.commands++;
-  const r = await fetch(`${URL_()}/get/${key}`, { headers: { Authorization: `Bearer ${TOKEN()}` } });
+  const r = await fetch(`${URL_()}/get/${key}`, { headers: { Authorization: `Bearer ${TOKEN()}` }, signal: AbortSignal.timeout(TIMEOUT) });
   const j = await r.json();
   if (!r.ok || !j || j.error) throw new Error("storage read failed");
   if (typeof j.result !== "string") return null;

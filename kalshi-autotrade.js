@@ -632,6 +632,18 @@ async function status() {
     recent: mine.slice(-10).reverse()
   };
 }
+// ---------- the running Kalshi round, for the box that is always on screen ----------
+// Read from Kalshi about once a second (real market, no key). Nothing older than a few seconds is passed off as current.
+async function roundNow() {
+  const m = await shared("round-now", async () => {
+    const r = await fetch(`${HOSTS.live}${API}/markets?series_ticker=${SERIES}&status=open&limit=5`, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(4000) });
+    if (!r.ok) return null;
+    const open = ((await r.json()).markets || []).filter(x => Date.parse(x.close_time) > Date.now()).sort((a, b) => Date.parse(a.close_time) - Date.parse(b.close_time))[0];
+    return open ? { ...open, readAt: Date.now() } : null;
+  });
+  if (!m || Date.parse(m.close_time) <= Date.now()) return null;          // the old round is never shown as the new one
+  return { ticker: m.ticker, closeTime: m.close_time, target: m.floor_strike ?? null, upPct: asPct(m.yes_ask_dollars), downPct: asPct(m.no_ask_dollars), readAt: m.readAt };
+}
 // ---------- the trade it is in right now, with live numbers ----------
 // Public Kalshi market reads and exchange prices (no key used), each shared between viewers. A number that could not
 // be read for 10 seconds is left out rather than shown old.
@@ -655,8 +667,11 @@ const autoState = () => ({ study: studied(), buyInOn: S.buyInOn === true, buyInP
 async function liveView() {
   const open = S.trades.filter(t => (t.status === "open" || t.status === "unconfirmed") && Date.parse(t.closeTime) > Date.now());
   const t = open.filter(x => x.mode === mode()).pop() || open.pop();
-  if (!t) return { now: Date.now(), auto: autoState(), trade: null };
-  const [real, demo, btc] = await Promise.all([publicMarket("live", t.ticker), t.mode === "demo" ? publicMarket("demo", t.ticker) : null, btcNow()]);
+  if (!t) {
+    const [round, btc] = await Promise.all([roundNow(), btcNow()]);
+    return { now: Date.now(), auto: autoState(), trade: null, round, btc: btc ? { price: btc.price, sources: btc.sources } : null };
+  }
+  const [real, demo, btc, round] = await Promise.all([publicMarket("live", t.ticker), t.mode === "demo" ? publicMarket("demo", t.ticker) : null, btcNow(), roundNow()]);
   const own = t.mode === "demo" ? demo : real, sell = own ? sellPrice(t.direction, own) : null;
   const m = real || demo;
   // Money on this trade right now, and the account since Start was pressed.
@@ -668,6 +683,7 @@ async function liveView() {
   return {
     now: Date.now(),
     auto: autoState(),
+    round,
     money: {
       paid, worth, pnlNow, pnlPct: pnlNow == null || !paid ? null : +(100 * pnlNow / paid).toFixed(1),
       ifWin: cents(n + soldNet - paid), ifLose: cents(soldNet - paid),
