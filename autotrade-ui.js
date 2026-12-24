@@ -31,6 +31,7 @@
     <input id="atLow" type="range" min="1" max="100" step="1" style="width:100%">
     <button id="atStart" class="primary">Start auto trading</button>
     <button id="atPause" class="primary">Pause</button>
+    <div id="atTimer" class="result" style="display:none"></div>
     <div id="atNow" class="result"><strong>Current trade</strong><p>Loading…</p></div>
     <button id="atCash" class="primary" style="display:none">Cash out now</button>
     <div id="atOut" class="result" aria-live="polite"><strong>Auto trading</strong><p>Loading balances…</p></div>`;
@@ -132,11 +133,16 @@
       const text = `AUTO TRADING STARTED on ${names[chosen]}.` + (at ? ` It will not trade this round. Next round begins at ${at}; it buys 2 to 3 minutes into it.` : "");
       say("✅ " + text);
       alert("✅ " + text);
+      pullNow();
     });
   });
   $("atPause").addEventListener("click", async () => {
     if (!verified) { say("Type your PIN and press Enter first."); return; }
-    if (await call("pause")) say("Paused.");
+    if (await call("pause")) {
+      say("Paused.");
+      if (now && now.auto) now.auto.on = false;
+      drawTimer(); pullNow();
+    }
   });
   // The trade it is in now. New numbers about every second; the clock counts down every second.
   let now = null, skew = 0, asking = false, got = 0;
@@ -149,8 +155,27 @@
     if ($("atCash").style) $("atCash").style.display = open ? "" : "none";
     $("atCash").textContent = "Cash out now" + (open && now.money && now.money.worth != null ? ` (about ${usd(now.money.worth)})` : "");
   };
+  // Countdown while auto trading is on. Kalshi's 15-minute rounds start on :00, :15, :30 and :45.
+  function drawTimer() {
+    const a = now && now.auto, box = $("atTimer");
+    if (box.style) box.style.display = a ? "" : "none";
+    if (!a) return;
+    if (Date.now() - got > 10e3) { box.innerHTML = "<strong>⚪ Lost the live connection. Trying again…</strong>"; return; }
+    if (!a.on) { box.innerHTML = "<strong>🔴 AUTO TRADING OFF</strong>"; return; }
+    const R = 15 * 60e3, t = Date.now() + skew, start = Math.floor(t / R) * R, next = start + R;
+    const clock = ms => { const s = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0"); };
+    let line;
+    if (a.firstRoundAt && t < a.firstRoundAt) line = "Waiting for the next round. It buys 2 to 3 minutes after that round starts.";
+    else if (now.trade) line = "In a trade now.";
+    else if (t - start < 2 * 60e3) line = `This round just started. Earliest buy in ${clock(start + 2 * 60e3 - t)}.`;
+    else if (t - start < 3 * 60e3) line = `ABOUT TO BUY: by ${clock(start + 3 * 60e3 - t)} from now.`;
+    else line = "No open trade this round.";
+    box.innerHTML = `<strong>🟢 AUTO TRADING ON · ${a.mode === "live" ? "REAL MONEY" : "DEMO"}</strong>
+      <p style="font-size:32px"><b>${clock(next - t)}</b><br><small>left in this round, then the next one starts</small></p><p>${e(line)}</p>`;
+  }
   function drawNow() {
     if (!now) return;
+    drawTimer();
     cashButton();
     const t = now.trade;
     if (Date.now() - got > 10e3) { $("atNow").innerHTML = "<strong>Current trade</strong><p>Lost the live connection. Trying again…</p>"; return; }

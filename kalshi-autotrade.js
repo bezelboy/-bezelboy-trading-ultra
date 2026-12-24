@@ -431,10 +431,11 @@ const publicMarket = (acct, ticker) => shared(`${acct}:${ticker}`, async () => {
 });
 const btcNow = () => shared("btc", () => require("./crypto-feeds").getCompositePrice({ symbol: "BTC/USD" }), 1900);
 const asPct = v => (Number(v) > 0 && Number(v) < 1 ? +(100 * Number(v)).toFixed(1) : null);
+const autoState = () => ({ on: S.enabled, mode: mode(), firstRoundAt: S.enabled && S.startedAt ? Math.ceil(S.startedAt / ROUND_MS) * ROUND_MS : null });
 async function liveView() {
   const open = S.trades.filter(t => (t.status === "open" || t.status === "unconfirmed") && Date.parse(t.closeTime) > Date.now());
   const t = open.filter(x => x.mode === mode()).pop() || open.pop();
-  if (!t) return { now: Date.now(), trade: null };
+  if (!t) return { now: Date.now(), auto: autoState(), trade: null };
   const [real, demo, btc] = await Promise.all([publicMarket("live", t.ticker), t.mode === "demo" ? publicMarket("demo", t.ticker) : null, btcNow()]);
   const own = t.mode === "demo" ? demo : real, sell = own ? sellPrice(t.direction, own) : null;
   const m = real || demo;
@@ -446,6 +447,7 @@ async function liveView() {
   const total = bal.balance != null && worth != null ? cents(bal.balance + worth) : null;
   return {
     now: Date.now(),
+    auto: autoState(),
     money: {
       paid, worth, pnlNow, pnlPct: pnlNow == null || !paid ? null : +(100 * pnlNow / paid).toFixed(1),
       ifWin: cents(n + soldNet - paid), ifLose: cents(soldNet - paid),
