@@ -4,6 +4,8 @@
 //   KALSHI_KEY_ID       your Kalshi API key ID
 //   KALSHI_PRIVATE_KEY  your Kalshi private key (the whole text)
 //   KALSHI_TRADE_MODE   demo (mock money, the default) or live (REAL money)
+//   KALSHI_DEMO_KEY_ID, KALSHI_DEMO_PRIVATE_KEY   optional: your demo.kalshi.co key, so the app can show the demo
+//                       balance too (and demo mode trades with it). KALSHI_KEY_ID is then your real account's key.
 // Timing in each round: no trade in the first 2 minutes; from 2 to 3 minutes only if the call is 70% or more;
 // from 3 minutes it trades whatever the call is. None in the last 2 minutes. Time left comes from Kalshi's own close time.
 // Cash out: sells when your side's Kalshi percentage (what you can sell at) reaches your high or falls to your low.
@@ -53,30 +55,37 @@ function save() {
 }
 
 // ---------- Kalshi ----------
-function privateKey() {
-  const pem = String(process.env.KALSHI_PRIVATE_KEY || "").replace(/\\n/g, "\n").trim();
+// Which key belongs to which account. Without separate demo keys, KALSHI_KEY_ID belongs to whatever KALSHI_TRADE_MODE says.
+function creds(acct) {
+  const e = process.env, hasDemo = !!(e.KALSHI_DEMO_KEY_ID && e.KALSHI_DEMO_PRIVATE_KEY);
+  if (acct === "demo" && hasDemo) return { id: e.KALSHI_DEMO_KEY_ID, pem: e.KALSHI_DEMO_PRIVATE_KEY };
+  if (acct === mode() || (acct === "live" && hasDemo)) return { id: e.KALSHI_KEY_ID, pem: e.KALSHI_PRIVATE_KEY };
+  return {};
+}
+function privateKey(acct = mode()) {
+  const pem = String(creds(acct).pem || "").replace(/\\n/g, "\n").trim();
   return crypto.createPrivateKey(pem);
 }
 function missing() {
   const m = [];
   if (String(process.env.AUTOTRADE_PIN || "").length < 6) m.push("AUTOTRADE_PIN (6+ characters)");
-  if (!process.env.KALSHI_KEY_ID) m.push("KALSHI_KEY_ID");
-  if (!process.env.KALSHI_PRIVATE_KEY) m.push("KALSHI_PRIVATE_KEY");
+  if (!creds(mode()).id) m.push("KALSHI_KEY_ID");
+  if (!creds(mode()).pem) m.push("KALSHI_PRIVATE_KEY");
   else try { privateKey(); } catch (_) { m.push("KALSHI_PRIVATE_KEY (could not be read: paste the whole key, BEGIN and END lines too)"); }
   if (mode() === "live" && !(UP_URL && UP_TOKEN)) m.push("Upstash variables (needed for real money so limits survive restarts)");
   return m;
 }
-async function kalshi(method, p, body) {
-  const ts = String(Date.now()), key = privateKey();
+async function kalshi(method, p, body, acct = mode()) {
+  const ts = String(Date.now()), key = privateKey(acct);
   const msg = Buffer.from(ts + method + API + p.split("?")[0]);
   const sig = key.asymmetricKeyType === "ed25519"
     ? crypto.sign(null, msg, key)
     : crypto.sign("sha256", msg, { key, padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST });
-  const r = await fetch(HOSTS[mode()] + API + p, {
+  const r = await fetch(HOSTS[acct] + API + p, {
     method, signal: AbortSignal.timeout(10000),
     headers: {
       Accept: "application/json", "Content-Type": "application/json",
-      "KALSHI-ACCESS-KEY": process.env.KALSHI_KEY_ID, "KALSHI-ACCESS-TIMESTAMP": ts, "KALSHI-ACCESS-SIGNATURE": sig.toString("base64")
+      "KALSHI-ACCESS-KEY": creds(acct).id, "KALSHI-ACCESS-TIMESTAMP": ts, "KALSHI-ACCESS-SIGNATURE": sig.toString("base64")
     },
     body: body ? JSON.stringify(body) : undefined
   });
@@ -312,10 +321,39 @@ function pinOk(req, res) {
   res.status(401).json({ error: want.length < 6 ? "Set AUTOTRADE_PIN on Render first." : "Wrong PIN." });
   return false;
 }
-function status() {
+// Money left in each account (read from Kalshi, kept 10 seconds) and the bot's own profit or loss on it.
+const seen = {};
+async function balanceOf(acct) {
+  if (!creds(acct).id || !creds(acct).pem) return { balance: null, why: acct === "demo" ? "add KALSHI_DEMO_KEY_ID and KALSHI_DEMO_PRIVATE_KEY on Render" : "no real account key on Render" };
+  const c = seen[acct];
+  if (c && Date.now() - c.at < 10e3) return c.v;
+  let v;
+  try {
+    const j = await kalshi("GET", "/portfolio/balance", null, acct);
+    const n = j.balance_dollars != null ? Number(j.balance_dollars) : Number(j.balance) / 100;
+    v = Number.isFinite(n) ? { balance: cents(n) } : { balance: null, why: "Kalshi sent no balance" };
+  } catch (e) { v = { balance: null, why: e.message }; }
+  seen[acct] = { at: Date.now(), v };
+  return v;
+}
+function lastDays(acct, days, now = Date.now()) {
+  const done = S.trades.filter(t => t.mode === acct && t.status === "settled" && (t.closedAt || t.at) > now - days * 86400e3);
+  return { pnl: cents(done.reduce((a, t) => a + t.pnl, 0)), trades: done.length };
+}
+function recordOf(acct) {
+  const T = S.totals[acct], pct = n => (T.tested ? +(100 * n / T.tested).toFixed(1) : null);
+  return { tested: T.tested, right: T.right, wrong: T.wrong, rightPct: pct(T.right), wrongPct: pct(T.wrong) };
+}
+async function accounts() {
+  const out = {};
+  await Promise.all(["live", "demo"].map(async a => { out[a] = { ...(await balanceOf(a)), total: S.totals[a].pnl, week: lastDays(a, 7), record: recordOf(a) }; }));
+  return out;
+}
+async function status() {
+  const money = await accounts();
   const T = S.totals[mode()], mine = S.trades.filter(t => t.mode === mode());
   return {
-    mode: mode(), enabled: S.enabled, perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
+    accounts: money, mode: mode(), enabled: S.enabled, perTrade: S.perTrade, dailyLimit: S.dailyLimit, exitHigh: S.exitHigh, exitLow: S.exitLow, note: S.note, missing: missing(),
     today: today(), record: { ...T, rightPct: T.tested ? +(100 * T.right / T.tested).toFixed(1) : null, wrongPct: T.tested ? +(100 * T.wrong / T.tested).toFixed(1) : null },
     waiting: mine.filter(t => t.status === "open" || t.status === "unconfirmed").length,
     recent: mine.slice(-10).reverse()
@@ -332,7 +370,7 @@ function register(app, opts) {
   };
   load().catch(() => {});
   app.get("/api/autotrade/info", (req, res) => res.json({ mode: mode(), missing: missing() }));
-  app.post("/api/autotrade/status", async (req, res) => { if (!pinOk(req, res) || !(await ready(res))) return; res.json(status()); });
+  app.post("/api/autotrade/status", async (req, res) => { if (!pinOk(req, res) || !(await ready(res))) return; res.json(await status()); });
   app.post("/api/autotrade/start", async (req, res) => {
     if (!pinOk(req, res) || !(await ready(res))) return;
     const need = missing();
@@ -346,11 +384,11 @@ function register(app, opts) {
     try { await kalshi("GET", "/portfolio/balance"); }
     catch (e) { return res.status(400).json({ error: `Kalshi (${mode()}) did not accept the key: ${e.message}` }); }
     S.perTrade = per; S.dailyLimit = lim; S.exitHigh = high; S.exitLow = low; S.enabled = true; S.note = "Running."; save();
-    res.json(status());
+    res.json(await status());
   });
   app.post("/api/autotrade/pause", async (req, res) => {
     if (!pinOk(req, res) || !(await ready(res))) return;
-    stop("Paused."); res.json(status());
+    stop("Paused."); res.json(await status());
   });
   const timer = setInterval(() => { if (!loaded) load().catch(() => {}); else tick(); }, 3000);
   if (timer.unref) timer.unref();

@@ -45,11 +45,13 @@
   labels();
 
   const money = v => (v < 0 ? "-$" : "$") + Math.abs(v).toFixed(2);
+  const signed = v => (v > 0 ? "+" : "") + money(v);
   function show(s) {
     const r = s.record;
     const rows = s.recent.map(t => `<li>${e(new Date(t.at).toLocaleString())}: ${e(t.direction)} · ${e(money(t.cost + t.fee))} · ${t.status === "settled" ? (t.won ? "RIGHT " : "WRONG ") + e(money(t.pnl)) + (t.exit ? " · cashed out " + e(t.exit) : "") : e(t.status === "open" ? "open" : t.status === "unconfirmed" ? "not confirmed yet" : t.status)}</li>`).join("");
     $("atOut").innerHTML = `<strong>${s.enabled ? "RUNNING" : "PAUSED"} · ${s.mode === "live" ? "REAL MONEY" : "practice (mock money)"}</strong>
       <p>${e(s.note)}</p>
+      ${["live", "demo"].map(a => { const x = s.accounts[a]; return `<p><b>${a === "live" ? "Real account" : "Demo account"}${s.mode === a ? " (bot trades this one)" : ""}</b><br>Money left: ${x.balance == null ? e("not shown: " + x.why) : e(money(x.balance))}<br>Total ${a === "live" ? "real" : "demo"} trades: ${e(x.record.tested)}<br>Wins: ${e(x.record.right)}${x.record.tested ? " (" + e(x.record.rightPct) + "%)" : ""} · Losses: ${e(x.record.wrong)}${x.record.tested ? " (" + e(x.record.wrongPct) + "%)" : ""}<br>Total profit/loss: ${e(signed(x.total))}<br>Last 7 days: ${e(signed(x.week.pnl))} (${e(x.week.trades)} trades)</p>`; }).join("")}
       ${s.enabled ? `<p><small>${e(money(s.perTrade))} per trade · daily loss limit ${s.dailyLimit == null ? "none" : e(money(s.dailyLimit))} · one trade per Kalshi round · cash out at ${e(s.exitHigh)}% or ${e(s.exitLow)}%</small></p>` : ""}
       <p><b>Its own trades:</b> ${r.tested ? `${e(r.right)} right and ${e(r.wrong)} wrong out of ${e(r.tested)} tested<br>${e(r.rightPct)}% right · ${e(r.wrongPct)}% wrong<br>Spent ${e(money(r.staked))} · fees ${e(money(r.fees))} · profit/loss ${e(money(r.pnl))}<br>Cashed out high ${e(r.cashedHigh || 0)} · low ${e(r.cashedLow || 0)}` : "no finished trades yet"}${s.waiting ? `<br>${e(s.waiting)} waiting for a result` : ""}</p>
       <p><small>Today: ${e(money(s.today.net))} from finished trades</small></p>
