@@ -3,7 +3,8 @@
 //   AUTOTRADE_PIN       a password you make up (6+ characters); the app asks for it
 //   KALSHI_KEY_ID       your Kalshi API key ID
 //   KALSHI_PRIVATE_KEY  your Kalshi private key (the whole text)
-//   KALSHI_TRADE_MODE   demo (mock money, the default) or live (REAL money)
+//   KALSHI_TRADE_MODE   demo (mock money, the default) or live (REAL money). The app's Demo / Real switch overrides it
+//                       until you change this variable again.
 //   KALSHI_DEMO_KEY_ID, KALSHI_DEMO_PRIVATE_KEY   optional: your demo.kalshi.co key, so the app can show the demo
 //                       balance too (and demo mode trades with it). KALSHI_KEY_ID is then your real account's key.
 // Timing in each round: no trade in the first 2 minutes; from 2 to 3 minutes only if the call is 70% or more;
@@ -20,11 +21,13 @@ const SURE_PCT = 70, WAIT_MS = 2 * 60e3, MUST_MS = 3 * 60e3, LAST_MS = 2 * 60e3;
 const UP_URL = process.env.UPSTASH_REDIS_REST_URL, UP_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN, UP_KEY = "bezelboy_autotrade";
 const FILE = path.join(__dirname, "kalshi-autotrade.json");
 
-const mode = () => (String(process.env.KALSHI_TRADE_MODE || "").trim().toLowerCase() === "live" ? "live" : "demo");
+const envMode = () => (String(process.env.KALSHI_TRADE_MODE || "").trim().toLowerCase() === "live" ? "live" : "demo");
 const blankTotals = () => ({ tested: 0, right: 0, wrong: 0, staked: 0, fees: 0, pnl: 0, cashedHigh: 0, cashedLow: 0 });
-let S = { enabled: false, mode: mode(), perTrade: 1, dailyLimit: 1, exitHigh: 100, exitLow: 1, note: "Not started.", trades: [], totals: { demo: blankTotals(), live: blankTotals() } };
+let S = { enabled: false, mode: envMode(), chosen: null, envSeen: null, perTrade: 1, dailyLimit: 1, exitHigh: 100, exitLow: 1, note: "Not started.", trades: [], totals: { demo: blankTotals(), live: blankTotals() } };
 let loaded = false, busy = false, makeCall = null;
-const tried = {};   // ticker -> { early, lastAt, attempts }
+// The account the bot trades: the one picked in the app, otherwise the Render variable.
+const mode = () => S.chosen || envMode();
+const tried = {};   // account:ticker -> { early, lastAt, attempts }
 let chain = Promise.resolve();
 
 // ---------- storage ----------
@@ -37,6 +40,9 @@ async function load() {
   } else {
     try { S = { ...S, ...JSON.parse(fs.readFileSync(FILE, "utf8")) }; } catch (_) {}
   }
+  // Changing the Render variable later wins over an older pick made in the app.
+  if (S.envSeen && S.envSeen !== envMode()) S.chosen = null;
+  S.envSeen = envMode();
   // Switching between demo and live never carries a running bot across.
   if (S.mode !== mode()) { S.mode = mode(); S.enabled = false; S.note = `Mode changed to ${S.mode}. Press Start again.`; }
   loaded = true;
@@ -59,7 +65,7 @@ function save() {
 function creds(acct) {
   const e = process.env, hasDemo = !!(e.KALSHI_DEMO_KEY_ID && e.KALSHI_DEMO_PRIVATE_KEY);
   if (acct === "demo" && hasDemo) return { id: e.KALSHI_DEMO_KEY_ID, pem: e.KALSHI_DEMO_PRIVATE_KEY };
-  if (acct === mode() || (acct === "live" && hasDemo)) return { id: e.KALSHI_KEY_ID, pem: e.KALSHI_PRIVATE_KEY };
+  if (acct === envMode() || (acct === "live" && hasDemo)) return { id: e.KALSHI_KEY_ID, pem: e.KALSHI_PRIVATE_KEY };
   return {};
 }
 function privateKey(acct = mode()) {
@@ -141,24 +147,24 @@ function sellPrice(direction, m) {
   const y = Number(direction === "UP" ? m.yes_bid_dollars : m.yes_ask_dollars);
   return y > 0 && y < 1 ? +(direction === "UP" ? y : 1 - y).toFixed(4) : null;
 }
-async function positionOf(ticker) {
-  const pos = await kalshi("GET", `/portfolio/positions?ticker=${ticker}`);
+async function positionOf(ticker, acct) {
+  const pos = await kalshi("GET", `/portfolio/positions?ticker=${ticker}`, null, acct);
   return (pos.market_positions || []).filter(p => p.ticker === ticker).reduce((a, p) => a + Number(p.position_fp ?? p.position ?? 0), 0);
 }
 
 // ---------- cash out ----------
 // Runs even while paused, so a trade that is already open stays protected.
 async function watch() {
-  for (const t of S.trades.filter(x => x.status === "open" && x.mode === mode() && Date.parse(x.closeTime) > Date.now())) {
+  for (const t of S.trades.filter(x => x.status === "open" && creds(x.mode).id && Date.parse(x.closeTime) > Date.now())) {
     try {
       // A sell that Kalshi never confirmed: see what is really still held before doing anything else.
       if (t.selling) {
-        const left = Math.abs(await positionOf(t.ticker));
+        const left = Math.abs(await positionOf(t.ticker, t.mode));
         if (left < held(t)) { bookSale(t, held(t) - left, t.selling.price); t.exit = t.selling.why; }
         delete t.selling; save();
         if (held(t) <= 0) { finish(t, 0, null); continue; }
       }
-      const m = (await kalshi("GET", `/markets/${t.ticker}`)).market;
+      const m = (await kalshi("GET", `/markets/${t.ticker}`, null, t.mode)).market;
       const price = m && sellPrice(t.direction, m);
       if (price == null) continue;
       const pctNow = price * 100;
@@ -171,7 +177,7 @@ async function watch() {
         const o = await kalshi("POST", "/portfolio/events/orders", {
           ticker: t.ticker, client_order_id: `bb-x-${t.ticker}-${Date.now()}`, side: up ? "ask" : "bid", count: String(held(t)),
           price: yesPrice.toFixed(4), time_in_force: "immediate_or_cancel", self_trade_prevention_type: "taker_at_cross", reduce_only: true
-        });
+        }, t.mode);
         delete t.selling;
         const filled = Number(o.fill_count);
         if (filled > 0) {
@@ -186,7 +192,7 @@ async function watch() {
         if (e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 409) {
           delete t.selling;
           S.note = `Could not cash out: ${e.message}`;
-          if ((await positionOf(t.ticker)) === 0) { t.status = "closed by hand"; t.closedAt = Date.now(); }
+          if ((await positionOf(t.ticker, t.mode)) === 0) { t.status = "closed by hand"; t.closedAt = Date.now(); }
           save();
         } else S.note = "Kalshi did not confirm the cash out. Checking what is still held.";
       }
@@ -196,15 +202,15 @@ async function watch() {
 
 // ---------- settle ----------
 async function settle() {
-  for (const t of S.trades.filter(x => (x.status === "open" || x.status === "unconfirmed") && Date.parse(x.closeTime) < Date.now() && x.mode === mode())) {
+  for (const t of S.trades.filter(x => (x.status === "open" || x.status === "unconfirmed") && Date.parse(x.closeTime) < Date.now() && creds(x.mode).id)) {
     try {
       if (t.status === "unconfirmed") {
-        const f = await kalshi("GET", `/portfolio/fills?ticker=${t.ticker}&limit=100`);
+        const f = await kalshi("GET", `/portfolio/fills?ticker=${t.ticker}&limit=100`, null, t.mode);
         const n = (f.fills || []).filter(x => !t.orderId || x.order_id === t.orderId).reduce((a, x) => a + Number(x.count_fp ?? x.count ?? 0), 0);
         if (!(n > 0)) { t.status = "not filled"; t.cost = 0; t.fee = 0; save(); continue; }
         t.fee = feeFor(n, t.costPer); t.count = n; t.cost = cents(n * t.costPer); t.status = "open";
       }
-      const j = await kalshi("GET", `/markets/${t.ticker}`);
+      const j = await kalshi("GET", `/markets/${t.ticker}`, null, t.mode);
       const res = j.market && j.market.result;
       if (res !== "yes" && res !== "no") continue;
       const result = res === "yes" ? "UP" : "DOWN";
@@ -215,7 +221,7 @@ async function settle() {
 
 // ---------- one trade ----------
 async function place(call, market) {
-  const t = tried[call.ticker];
+  const t = tried[`${mode()}:${call.ticker}`];
   const up = call.direction === "UP";
   const yesPrice = Number(up ? market.yes_ask_dollars : market.yes_bid_dollars);
   const cost = +(up ? yesPrice : 1 - yesPrice).toFixed(4);
@@ -290,7 +296,7 @@ async function tick() {
     const m = (list.markets || []).sort((a, b) => a.close_time.localeCompare(b.close_time))[0];
     if (!m) { S.note = `No open BTC 15-minute market on Kalshi ${mode()} right now.`; return; }
     const left = Date.parse(m.close_time) - Date.now(), elapsed = ROUND_MS - left;
-    const t = tried[m.ticker] || (tried[m.ticker] = { attempts: 0, lastAt: 0 });
+    const key = `${mode()}:${m.ticker}`, t = tried[key] || (tried[key] = { attempts: 0, lastAt: 0 });
     const mine = S.trades.filter(x => x.mode === mode());
     if (t.hands || mine.some(x => x.ticker === m.ticker && (x.status === "open" || x.status === "unconfirmed"))) return;
     // One trade per Kalshi round: after it ends (held or cashed out) the next one waits for the next round.
@@ -369,10 +375,11 @@ function register(app, opts) {
     return loaded;
   };
   load().catch(() => {});
-  app.get("/api/autotrade/info", (req, res) => res.json({ mode: mode(), missing: missing() }));
+  app.get("/api/autotrade/info", async (req, res) => { if (!(await ready(res))) return; res.json({ mode: mode(), missing: missing() }); });
   app.post("/api/autotrade/status", async (req, res) => { if (!pinOk(req, res) || !(await ready(res))) return; res.json(await status()); });
   app.post("/api/autotrade/start", async (req, res) => {
     if (!pinOk(req, res) || !(await ready(res))) return;
+    if (mode() === "live" && req.body.mode !== "live") return res.status(400).json({ error: "The bot is set to REAL money. Tap Start again to confirm." });
     const need = missing();
     if (need.length) return res.status(400).json({ error: "Missing on Render: " + need.join(", ") });
     const per = dollars(req.body.perTrade), lim = req.body.dailyLimit === null ? null : dollars(req.body.dailyLimit);
@@ -384,6 +391,24 @@ function register(app, opts) {
     try { await kalshi("GET", "/portfolio/balance"); }
     catch (e) { return res.status(400).json({ error: `Kalshi (${mode()}) did not accept the key: ${e.message}` }); }
     S.perTrade = per; S.dailyLimit = lim; S.exitHigh = high; S.exitLow = low; S.enabled = true; S.note = "Running."; save();
+    res.json(await status());
+  });
+  // Demo / Real switch. Always leaves the bot paused, so nothing trades on the new account until Start is pressed.
+  app.post("/api/autotrade/mode", async (req, res) => {
+    if (!pinOk(req, res) || !(await ready(res))) return;
+    const to = req.body.mode;
+    if (to !== "demo" && to !== "live") return res.status(400).json({ error: "Pick Demo or Real." });
+    if (to === mode()) return res.json(await status());
+    const name = to === "live" ? "Real" : "Demo";
+    if (!creds(to).id || !creds(to).pem) return res.status(400).json({ error: `No ${name} key on Render yet, so it did not switch.` });
+    if (to === "live" && !(UP_URL && UP_TOKEN)) return res.status(400).json({ error: "Upstash variables are needed for real money, so it did not switch." });
+    try { await kalshi("GET", "/portfolio/balance", null, to); }
+    catch (e) { return res.status(400).json({ error: `Kalshi did not accept the ${name} key, so it did not switch: ${e.message}` }); }
+    stop("Paused to switch accounts.");
+    for (let i = 0; busy && i < 150; i++) await new Promise(r => setTimeout(r, 100));   // let a trade in progress finish first
+    if (busy) return res.status(409).json({ error: "The bot is paused but still finishing a step. Tap the switch again." });
+    S.enabled = false; S.chosen = to; S.mode = to; S.note = `Switched to ${name}. Press Start to trade.`;
+    await save();
     res.json(await status());
   });
   app.post("/api/autotrade/pause", async (req, res) => {

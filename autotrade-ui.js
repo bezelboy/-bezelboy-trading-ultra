@@ -13,6 +13,9 @@
     <div class="section-head"><h3>Auto trade · Kalshi BTC 15 min</h3><span class="muted" id="atMode"></span></div>
     <label for="atPin">Your auto-trade PIN</label>
     <input id="atPin" type="password" autocomplete="off" style="${field}">
+    <label>Account the bot trades (switching pauses it)</label>
+    <button id="atDemo" class="primary">Demo (pretend money)</button>
+    <button id="atLive" class="primary">Real money</button>
     <label for="atPer">Spend per trade: <b id="atPerV"></b></label>
     <input id="atPer" type="range" min="1" max="100" step="1" style="width:100%">
     <label for="atLim">Most to lose per day: <b id="atLimV"></b></label>
@@ -46,7 +49,13 @@
 
   const money = v => (v < 0 ? "-$" : "$") + Math.abs(v).toFixed(2);
   const signed = v => (v > 0 ? "+" : "") + money(v);
+  function mark(m) {
+    $("atMode").textContent = m === "live" ? "REAL MONEY" : "PRACTICE";
+    $("atDemo").textContent = (m === "demo" ? "✓ " : "") + "Demo (pretend money)";
+    $("atLive").textContent = (m === "live" ? "✓ " : "") + "Real money";
+  }
   function show(s) {
+    mark(s.mode);
     const r = s.record;
     const rows = s.recent.map(t => `<li>${e(new Date(t.at).toLocaleString())}: ${e(t.direction)} · ${e(money(t.cost + t.fee))} · ${t.status === "settled" ? (t.won ? "RIGHT " : "WRONG ") + e(money(t.pnl)) + (t.exit ? " · cashed out " + e(t.exit) : "") : e(t.status === "open" ? "open" : t.status === "unconfirmed" ? "not confirmed yet" : t.status)}</li>`).join("");
     $("atOut").innerHTML = `<strong>${s.enabled ? "RUNNING" : "PAUSED"} · ${s.mode === "live" ? "REAL MONEY" : "practice (mock money)"}</strong>
@@ -72,13 +81,15 @@
   }
   $("atStart").addEventListener("click", () => {
     const per = +$("atPer").value, lim = $("atNoLim").checked ? null : +$("atLim").value;
-    const go = () => call("start", { perTrade: per, dailyLimit: lim, exitHigh: +$("atHigh").value, exitLow: +$("atLow").value });
+    const go = mode => call("start", { mode, perTrade: per, dailyLimit: lim, exitHigh: +$("atHigh").value, exitLow: +$("atLow").value });
     fetch(`${API_BASE}/api/autotrade/info`).then(r => r.json()).then(i => {
-      if (i.mode !== "live" || confirm(`REAL MONEY: $${per} per trade, one trade every 15-minute round, daily loss limit ${lim == null ? "NONE" : "$" + lim}. Start?`)) go();
+      if (i.mode !== "live" || confirm(`REAL MONEY: $${per} per trade, one trade every 15-minute round, daily loss limit ${lim == null ? "NONE" : "$" + lim}. Start?`)) go(i.mode);
     }).catch(() => { $("atOut").innerHTML = "<strong>Server not reachable.</strong>"; });
   });
+  $("atDemo").addEventListener("click", () => call("mode", { mode: "demo" }));
+  $("atLive").addEventListener("click", () => { if (confirm("Switch to REAL MONEY? It stays paused until you press Start.")) call("mode", { mode: "live" }); });
   $("atPause").addEventListener("click", () => call("pause"));
   $("atPin").addEventListener("change", () => call("status"));
   setInterval(() => { if ($("atPin").value && !document.hidden) call("status"); }, 15000);
-  fetch(`${API_BASE}/api/autotrade/info`).then(r => r.json()).then(i => { $("atMode").textContent = i.mode === "live" ? "REAL MONEY" : "PRACTICE"; }).catch(() => {});
+  fetch(`${API_BASE}/api/autotrade/info`).then(r => r.json()).then(i => { if (i.mode) mark(i.mode); }).catch(() => {});
 })();
