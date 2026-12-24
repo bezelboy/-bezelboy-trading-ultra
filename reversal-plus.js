@@ -23,4 +23,4 @@ function extend(rev, extras) {
   if (rev.log) { rev.log.pct = pct; rev.log.z = +(rev.log.z + shift).toFixed(4); }
   return rev;
 }
-module.exports = { extend };
+module.exports = { extend, label };

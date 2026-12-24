@@ -261,7 +261,8 @@ app.get("/api/signal", async (req, res) => {
       reasons,
       votes: result.votes,
       indicators: result.indicators,
-      stats: stats()
+      stats: stats(),
+      shared: require("./kalshi-learn").sharedView(sym.symbol)     // what the rest of the bot knows right now
     };
 
     if ((direction === "BUY" || direction === "SELL") &&

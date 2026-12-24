@@ -141,6 +141,24 @@ function apply(interval, z, f) {
   return { z: used ? z + push : z, used, info: { read: Object.keys(f).length, learnedFrom: m.n, testedSlots: p.rounds, needed: NEEDED, proven: p.proven, pushPoints: used ? +((sig(z + push) - sig(z)) * 100).toFixed(1) : 0 } };
 }
 
+// The reversal chance gets the same information, with the same rule: it moves only after it has proven that it makes
+// the chance more accurate on real results. Changes `rev` in place.
+const SIDELESS = /^(volatileNow|choppyNow|timeLeft|upComeBacksPerRound|downComeBacksPerRound)$/;
+function applyReversal(interval, rev, kx, up) {
+  if (!kx || !rev || !rev.log || !rev.info || !Number.isFinite(rev.pct)) return rev;
+  const f = {};
+  for (const [k, v] of Object.entries(kx)) f[k] = SIDELESS.test(k) || up ? v : -v;     // measured along the call
+  const m = market("rev:" + interval), p = proof(m), q = clamp(rev.pct / 100, 0.02, 0.95), base = Math.log(q / (1 - q)), push = pushOf(m.w, f);
+  rev.log.kx = { f, base: +base.toFixed(4) };
+  rev.info.shared = { read: Object.keys(f).length, learnedFrom: m.n, testedSlots: p.rounds, needed: NEEDED, used: p.proven && Math.abs(push) > 1e-9 };
+  if (!rev.info.shared.used) return rev;
+  const pct = +(clamp(sig(base + push), 0.02, 0.95) * 100).toFixed(1);
+  if (Array.isArray(rev.info.factors)) rev.info.factors.push({ name: "Kalshi information", effectPoints: +(pct - rev.pct).toFixed(1), detail: "What the bot knows about the Kalshi round, used because it has proven to make this chance more accurate." });
+  rev.pct = rev.info.chancePct = rev.log.pct = pct;
+  rev.info.label = require("./reversal-plus").label(pct);
+  return rev;
+}
+
 // Learns once from every finished prediction that carried Kalshi information (p.kx).
 function learnResolved(log, intervalMs) {
   if (!loaded) return false;
@@ -158,8 +176,21 @@ function learnResolved(log, intervalMs) {
     for (const [k, v] of Object.entries(f)) m.w[k] = clamp((m.w[k] || 0) - LR * (err * v + L2 * (m.w[k] || 0)), -1, 1);
     m.n++;
   }
+  for (const p of log) {
+    const k = p.rv && p.rv.kx;
+    if (!k || k.done || !p.outcome) continue;
+    k.done = true; changed = true;
+    if (p.outcome !== "WIN" && p.outcome !== "LOSS") continue;
+    const y = p.outcome === "LOSS" ? 1 : 0, m = market("rev:" + p.interval);      // 1 = it did reverse
+    const loss = z => -Math.log(clamp(y ? sig(z) : 1 - sig(z), 0.001, 1));
+    const shadow = k.base + pushOf(m.w, k.f);
+    m.tests = m.tests.concat({ k: Math.floor(p.askedAt / (intervalMs[p.interval] || 60e3)), d: loss(k.base) - loss(shadow) }).slice(-600);
+    const err = sig(shadow) - y;
+    for (const [n, v] of Object.entries(k.f)) m.w[n] = clamp((m.w[n] || 0) - LR * (err * v + L2 * (m.w[n] || 0)), -1, 1);
+    m.n++;
+  }
   if (changed) save();
   return changed;
 }
 
-module.exports = { init, collect, apply, learnResolved };
+module.exports = { init, collect, apply, applyReversal, learnResolved };

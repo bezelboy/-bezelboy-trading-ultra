@@ -896,6 +896,7 @@ const LAB_SETUPS = [
   { id: "min7", name: "Buy from minute 7, hold to end", minute: 7 },
   { id: "sure70", name: "Only 70%+ sure, hold to end", minute: 3, sure: 70 },
   { id: "sure80", name: "Only 80%+ sure, hold to end", minute: 3, sure: 80 },
+  { id: "check", name: "Price check on, hold to end", minute: 3, check: true },
   { id: "cash", name: "Buy from minute 3, your cash-outs", minute: 3, cashOut: true }
 ];
 const LAB_STAKE = 5, LAB_GAP = 0.15, LAB_CALL_MS = 30e3, LAB_PROOF = 100;
@@ -956,6 +957,8 @@ async function labStep(deps, now = Date.now()) {
         const price = labPrices(c.direction, (await deps.market()) || m);
         for (const s of due) {
           if (s.sure && !(c.chancePct >= s.sure)) continue;
+          // same rule as your Price check button: only buy when the chance beats the price plus the fee
+          if (s.check && !(price.buy != null && c.chancePct > 100 * price.buy + 7 * price.buy * (1 - price.buy))) continue;
           if (price.buy == null || price.sell == null || price.buy - price.sell > LAB_GAP + 1e-9 || price.buy >= high - 1e-9) continue;
           if (s.cashOut && price.sell <= low + 1e-9) continue;
           let n = Math.floor(LAB_STAKE / price.buy);
@@ -1091,10 +1094,26 @@ function register(app) {
   });
 }
 
+// What the bot currently knows about the running Kalshi round, shown with the Analyze and Scan results.
+function sharedView(symbol, now = Date.now()) {
+  if (symbol !== "BTC/USD") return null;
+  for (let i = S.records.length - 1; i >= 0; i--) {
+    const x = S.records[i];
+    if (!x.closeTime || Date.parse(x.closeTime) <= now) continue;
+    if (!x.kalshiCallDirection) continue;
+    return {
+      kalshiCall: x.kalshiCallDirection, chancePct: x.kalshiCallChancePct, allIn: x.allInDirection,
+      allInPct: x.allInUpPct == null ? null : r1(Math.max(x.allInUpPct, 100 - x.allInUpPct)), target: x.kalshiTarget,
+      expectedPrice: x.expPrice ?? null, reversalPrice: x.revLevel ?? null, minutesAgo: Math.max(0, Math.round((now - x.askedAt) / 60e3))
+    };
+  }
+  return null;
+}
+
 // The bot's most recent Kalshi call in one round (read by kalshi-context.js).
 function lastCall(ticker) {
   for (let i = S.records.length - 1; i >= 0; i--) if (S.records[i].ticker === ticker && !S.records[i].lab) return S.records[i];
   return null;
 }
 
-module.exports = { inputCheck, labStart, labStep, labReport, lastCall, addTick, priceGap, offsetFor, register, record, decide, targetCall, forPrediction, resolveDue, report };
+module.exports = { sharedView, inputCheck, labStart, labStep, labReport, lastCall, addTick, priceGap, offsetFor, register, record, decide, targetCall, forPrediction, resolveDue, report };

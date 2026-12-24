@@ -189,7 +189,7 @@ function registerScan(app, deps) {
       }
 
       const one = await scanOne(deps, sym.symbol);
-      return res.json({ ...one, scannedAt: new Date().toISOString(), note: NOTE });
+      return res.json({ ...one, shared: require("./kalshi-learn").sharedView(sym.symbol), scannedAt: new Date().toISOString(), note: NOTE });
     } catch (err) {
       return res.status(502).json({ error: err && err.message ? err.message : "Scan error." });
     }

@@ -92,11 +92,20 @@ if (analyzeButton) analyzeButton.addEventListener("click", async () => {
       ${d.error ? `<p>${escapeHtml(d.error)}</p>` : ""}
       ${reasons ? `<ul class="why">${reasons}</ul>` : ""}
       ${planHtml(d.plan)}
+      ${sharedHtml(d.shared, d.direction)}
       <p>Indicator agreement ${escapeHtml(d.score ?? 0)}%. This is not a win probability. Paper-test first.</p>`;
   } catch (error) {
     result.innerHTML = `<strong>NO DATA / NO SIGNAL</strong><p>${escapeHtml(error.message)}</p>`;
   }
 });
+
+// What the rest of the bot knows about the running Kalshi round (BTC only), next to the Analyze and Scan results.
+function sharedHtml(s, direction) {
+  if (!s) return "";
+  const e = v => escapeHtml(v), $ = v => "$" + Number(v).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const side = direction === "BUY" ? "UP" : direction === "SELL" ? "DOWN" : null;
+  return `<p><b>What the bot knows this Kalshi round</b> (${e(s.minutesAgo)} min ago)<br>Kalshi call: ${e(s.kalshiCall)} ${e(s.chancePct)}%${s.allIn ? `<br>All-in verdict: ${e(s.allIn)} ${e(s.allInPct)}%` : ""}${s.target ? `<br>Target: ${e($(s.target))}` : ""}${s.expectedPrice ? `<br>Expected at round end: ${e($(s.expectedPrice))}` : ""}${s.reversalPrice ? `<br>Likely reversal price: ${e($(s.reversalPrice))}` : ""}${side ? `<br><b>This signal ${side === s.kalshiCall ? "agrees" : "disagrees"} with the Kalshi call.</b>` : ""}</p>`;
+}
 
 // ---- Scan all timeframes --------------------------------------------------
 function tfRows(timeframes) {
@@ -123,7 +132,7 @@ if (scanButton) scanButton.addEventListener("click", async () => {
     const headline = d.found > 0
       ? `${d.found} of ${d.timeframes.length} timeframes have a valid setup`
       : "No timeframe has a valid setup right now";
-    scanResult.innerHTML = `<strong>${escapeHtml(headline)}</strong>${tfRows(d.timeframes)}<p>${escapeHtml(d.note || "")}</p>`;
+    scanResult.innerHTML = `<strong>${escapeHtml(headline)}</strong>${tfRows(d.timeframes)}${sharedHtml(d.shared)}<p>${escapeHtml(d.note || "")}</p>`;
   } catch (error) {
     scanResult.innerHTML = `<strong>SCAN FAILED</strong><p>${escapeHtml(error.message)}</p>`;
   }
@@ -193,7 +202,7 @@ function renderScanAll(found, watching, quiet, failed, done, total) {
   const section = (title, list, onlyHits) => list.length
     ? `<h4>${escapeHtml(title)}</h4>` + list.map(d =>
         `<div><b>${escapeHtml(d.symbol)}</b>${tfRows(d.timeframes.filter(t => onlyHits
-          ? (t.direction === "BUY" || t.direction === "SELL") : t.watch))}</div>`).join("")
+          ? (t.direction === "BUY" || t.direction === "SELL") : t.watch))}${sharedHtml(d.shared)}</div>`).join("")
     : "";
   const head = found.length
     ? `${found.length} instrument${found.length > 1 ? "s" : ""} with a valid setup`

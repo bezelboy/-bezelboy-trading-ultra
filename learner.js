@@ -770,6 +770,7 @@ async function predictLive(deps, symbol, interval, opts = {}) {
   const rev = upgrades.extendReversal(blend.reversal(ms, {
     up, confidence: Math.max(pModel, 1 - pModel), votes: snap.found.map(f => f.v), htf: snap.hb
   }, memory.reversalParams()), ex, up);
+  kctx.applyReversal(interval, rev, kxFeatures, up);     // changes nothing until it has proven it helps
   // Where this market most likely turns back: from the same fresh candles, after the direction is decided. Never throws.
   let rp = null;
   if (flags.on("REVERSALPRICE")) {     // automatic and auto-trade picks too, not only your taps
