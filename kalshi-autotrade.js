@@ -149,8 +149,9 @@ function finish(t, payout, result) {
   // A trade you bought by hand is scored on its own line, so the bot's right / wrong stays the bot's. Its money still
   // counts in the account's profit or loss.
   if (t.manual) { S.hand = S.hand || {}; const H = S.hand[t.mode] = S.hand[t.mode] || { tested: 0, right: 0, wrong: 0 }; H.tested++; t.won ? H.right++ : H.wrong++; }
+  // A fill of less than one whole contract (a few cents) is not a test of the call: its money counts, not a win or loss.
   else {
-    T.tested++; t.won ? T.right++ : T.wrong++;
+    if (!(t.count < 1)) { T.tested++; t.won ? T.right++ : T.wrong++; }
     if (t.exit === "high") T.cashedHigh = (T.cashedHigh || 0) + 1;
     if (t.exit === "low") T.cashedLow = (T.cashedLow || 0) + 1;
   }
@@ -362,10 +363,10 @@ function whenWin(mine, tz) {
   const done = mine.filter(t => t.status === "settled" && Number.isFinite(t.pnl));
   const bot = done.filter(t => !t.manual);
   const row = (name, list) => {
-    const wins = list.filter(t => t.pnl > 0).length, profit = cents(list.reduce((a, t) => a + t.pnl, 0));
+    const real = list.filter(t => !(t.count < 1)), wins = real.filter(t => t.pnl > 0).length, profit = cents(list.reduce((a, t) => a + t.pnl, 0));
     const spent = cents(list.reduce((a, t) => a + t.cost + t.fee, 0));
-    return { name, trades: list.length, wins, winPct: list.length ? +(100 * wins / list.length).toFixed(1) : null, profit, spent,
-      returnPct: spent ? +(100 * profit / spent).toFixed(1) : null, few: list.length < FEW };
+    return { name, trades: real.length, wins, winPct: real.length ? +(100 * wins / real.length).toFixed(1) : null, profit, spent,
+      returnPct: spent ? +(100 * profit / spent).toFixed(1) : null, few: real.length < FEW };
   };
   // bands: [name, test]. Empty lines are left out.
   const split = (bands, value) => bands.map(([name, test]) => row(name, bot.filter(t => { const v = value(t); return v != null && test(v); }))).filter(x => x.trades);
